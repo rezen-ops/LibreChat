@@ -6,12 +6,8 @@ function blockRemoteChat(req, res, next) {
   if (req.method !== 'POST') {
     return next();
   }
-  const { path } = req;
-  if (
-    path === '/v1/chat/completions' ||
-    path === '/v1/responses' ||
-    path.startsWith('/v1/responses/')
-  ) {
+  // Express routing is case-insensitive and ignores trailing slashes; match the same way.
+  if (/^\/v1\/(chat\/completions|responses)(\/|$)/i.test(req.path)) {
     return res.status(403).json({
       error: {
         code: 'remote_chat_disabled',
