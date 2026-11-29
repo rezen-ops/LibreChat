@@ -1,0 +1,401 @@
+const { randomUUID } = require('crypto');
+const { LibreError } = require('./libre');
+const { ToolError, resolveAgent } = require('./agents');
+
+/**
+ * KMH: run agents through Libre's own UI chat routes as the caller, so every
+ * KMH tool guard applies. Stratos filings pause for approval and the person
+ * must confirm in their own chat; this module never approves anything itself.
+ */
+
+const APPROVAL_INSTRUCTION =
+  'STOP. Do not approve this yourself. Show the user exactly what will be filed, ask them to confirm, and call `approve_action` only if their next message is an explicit yes to this action. Anything else (silence, "maybe", a new topic, an earlier approval) means decline.';
+
+const NO_PARENT = '00000000-0000-0000-0000-000000000000';
+const DEFAULT_WAIT_MS = 60000;
+const MAX_ARGS_CHARS = 2000;
+const STRATOS_CREATE = 'stratos_create_campaigns';
+const STRATOS_SERVER = '_mcp_stratos-';
+const EXPIRED_MESSAGE = 'This approval expired. Ask the agent again.';
+const QUESTION_MESSAGE =
+  'This agent asked a question that the MCP cannot answer yet; continue in the Libre UI.';
+const STOPPED_MESSAGE = 'The agent run was stopped before it finished.';
+const FAILED_MESSAGE = 'The agent run ended with an error.';
+const TIMEOUT = Symbol('timeout');
+
+const enc = encodeURIComponent;
+
+/** Agents leave `text` empty; the reply lives in the `type: 'text'` content parts. */
+function textOf(message) {
+  const parts = Array.isArray(message?.content) ? message.content : [];
+  const joined = parts
+    .filter((p) => p?.type === 'text' && typeof p.text === 'string')
+    .map((p) => p.text)
+    .join('');
+  return joined || (typeof message?.text === 'string' ? message.text : '');
+}
+
+function errorText(data, fallback) {
+  if (typeof data === 'string' && data) {
+    return data;
+  }
+  const candidates = [data?.error, data?.error?.message, data?.message];
+  return candidates.find((m) => typeof m === 'string' && m) ?? fallback;
+}
+
+function parseArgs(args) {
+  if (typeof args !== 'string') {
+    return args ?? {};
+  }
+  try {
+    return JSON.parse(args);
+  } catch {
+    return args;
+  }
+}
+
+function truncatedJson(value) {
+  const json = typeof value === 'string' ? value : JSON.stringify(value);
+  return json.length > MAX_ARGS_CHARS ? `${json.slice(0, MAX_ARGS_CHARS)}… (truncated)` : json;
+}
+
+function stratosBrand(toolName) {
+  const i = toolName.indexOf(STRATOS_SERVER);
+  return i === -1 ? 'unknown brand' : toolName.slice(i + STRATOS_SERVER.length) || 'unknown brand';
+}
+
+/** Stratos schema: `campaigns[]` of `{ name, send_date, send_time? }`. */
+function campaignLine(campaign) {
+  const name = campaign?.name ?? campaign?.title ?? '(no name)';
+  const date = campaign?.send_date ?? campaign?.date ?? campaign?.scheduled_at ?? '(no date)';
+  const time = campaign?.send_time ? ` ${campaign.send_time}` : '';
+  return `- ${name}, ${date}${time}`;
+}
+
+function summarizeRequest({ name = 'unknown tool', arguments: rawArgs }) {
+  const args = parseArgs(rawArgs);
+  if (!name.startsWith(STRATOS_CREATE)) {
+    return `Run tool ${name} with arguments: ${truncatedJson(args)}`;
+  }
+  const brand = stratosBrand(name);
+  const campaigns = args?.campaigns;
+  if (!Array.isArray(campaigns)) {
+    return `File to Stratos for brand "${brand}" (${name}) with arguments: ${truncatedJson(args)}`;
+  }
+  const count = `${campaigns.length} campaign${campaigns.length === 1 ? '' : 's'}`;
+  const lines = campaigns.map(campaignLine).join('\n');
+  return truncatedJson(`File ${count} to Stratos for brand "${brand}":\n${lines}`);
+}
+
+/** needs_approval for a tool approval; the out-of-scope question pause is an error. */
+function approvalResult(conversationId, pendingAction) {
+  const payload = pendingAction?.payload;
+  if (payload?.type !== 'tool_approval') {
+    return { status: 'error', error: QUESTION_MESSAGE, conversation_id: conversationId };
+  }
+  const requests = Array.isArray(payload.action_requests) ? payload.action_requests : [];
+  const expires = Number.isFinite(pendingAction.expiresAt)
+    ? new Date(pendingAction.expiresAt).toISOString()
+    : null;
+  return {
+    status: 'needs_approval',
+    conversation_id: conversationId,
+    action: {
+      action_id: pendingAction.actionId,
+      summary: requests.map(summarizeRequest).join('\n\n'),
+      tools: requests.map((r) => ({ name: r.name, arguments: parseArgs(r.arguments) })),
+      expires_at: expires,
+    },
+  };
+}
+
+/** A 503 SERVER_NOT_READY means the run is still settling: report it as running. */
+async function readStatus(client, conversationId) {
+  try {
+    return await client.json('GET', `/api/agents/chat/status/${enc(conversationId)}`);
+  } catch (err) {
+    if (err instanceof LibreError && err.status === 503) {
+      return { active: true, status: 'running' };
+    }
+    throw err;
+  }
+}
+
+async function readMessages(client, conversationId) {
+  const messages = await client.json('GET', `/api/messages/${enc(conversationId)}`);
+  if (!Array.isArray(messages) || messages.length === 0) {
+    throw new ToolError(
+      'conversation_not_found',
+      `No conversation ${conversationId} that you can access.`,
+    );
+  }
+  return messages;
+}
+
+/** The finished turn's reply: the last message, unless the user wrote it. */
+function replyResult(conversationId, messages) {
+  const last = messages[messages.length - 1];
+  if (!last || last.isCreatedByUser) {
+    return {
+      status: 'error',
+      conversation_id: conversationId,
+      error: 'No reply was saved for the last message.',
+    };
+  }
+  const reply = textOf(last);
+  if (last.error) {
+    return { status: 'error', conversation_id: conversationId, error: reply || FAILED_MESSAGE };
+  }
+  return { status: 'done', conversation_id: conversationId, reply };
+}
+
+async function replyFromMessages(client, conversationId) {
+  return replyResult(conversationId, await readMessages(client, conversationId));
+}
+
+async function conversationAgentId(client, conversationId) {
+  try {
+    const convo = await client.json('GET', `/api/convos/${enc(conversationId)}`);
+    return convo?.agent_id;
+  } catch (err) {
+    if (err instanceof LibreError && err.status === 404) {
+      return undefined;
+    }
+    throw err;
+  }
+}
+
+/**
+ * Read a run's SSE stream until it is final, aborted, failed, paused on a new
+ * action, or `waitMs` passes. Leaving the stream does not stop the run.
+ */
+async function followStream(client, path, conversationId, { waitMs, decidedActionId }) {
+  const usage = { inputTokens: 0, outputTokens: 0 };
+  let sawUsage = false;
+  const withUsage = (result) => (sawUsage ? { ...result, usage } : result);
+
+  async function onPayload(data) {
+    if (data?.event === 'on_token_usage') {
+      usage.inputTokens += Number(data.data?.input_tokens) || 0;
+      usage.outputTokens += Number(data.data?.output_tokens) || 0;
+      sawUsage = true;
+      return null;
+    }
+    if (data?.event === 'on_pending_action') {
+      const action = data.data;
+      return action?.actionId === decidedActionId ? null : approvalResult(conversationId, action);
+    }
+    if (data?.sync) {
+      for (const event of data.pendingEvents ?? []) {
+        const result = await onPayload(event);
+        if (result) {
+          return result;
+        }
+      }
+      const action = data.resumeState?.pendingAction;
+      return action && action.actionId !== decidedActionId
+        ? approvalResult(conversationId, action)
+        : null;
+    }
+    if (!data?.final) {
+      return null;
+    }
+    if (data.reconcile) {
+      return replyFromMessages(client, conversationId);
+    }
+    const reply = textOf(data.responseMessage);
+    const partial = reply ? { reply } : {};
+    if (data.aborted) {
+      return {
+        status: 'error',
+        conversation_id: conversationId,
+        error: STOPPED_MESSAGE,
+        ...partial,
+      };
+    }
+    if (data.error) {
+      return {
+        status: 'error',
+        conversation_id: conversationId,
+        error: errorText(data, FAILED_MESSAGE),
+        ...partial,
+      };
+    }
+    return { status: 'done', conversation_id: conversationId, reply };
+  }
+
+  const controller = new AbortController();
+  let timer;
+  const timeout = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(TIMEOUT), waitMs);
+  });
+  const frames = client.stream(path, { signal: controller.signal })[Symbol.asyncIterator]();
+  try {
+    for (;;) {
+      const next = frames.next();
+      next.catch(() => {});
+      const step = await Promise.race([next, timeout]);
+      if (step === TIMEOUT) {
+        return withUsage({ status: 'running', conversation_id: conversationId });
+      }
+      if (step.done) {
+        return withUsage(await getReply(client, { conversation_id: conversationId }));
+      }
+      const { event, data } = step.value;
+      if (event === 'error') {
+        return withUsage({
+          status: 'error',
+          conversation_id: conversationId,
+          error: errorText(data, FAILED_MESSAGE),
+        });
+      }
+      const result = await onPayload(data);
+      if (result) {
+        return withUsage(result);
+      }
+    }
+  } catch (err) {
+    // 404: the job already finished and was deleted, so the reply is saved.
+    if (err instanceof LibreError && err.status === 404) {
+      return withUsage(await replyFromMessages(client, conversationId));
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+    frames.return?.().catch(() => {});
+  }
+}
+
+function busyError(conversationId, status) {
+  if (status.status === 'requires_action') {
+    return new ToolError(
+      'conversation_busy',
+      `Conversation ${conversationId} is waiting for an approval. Use get_reply to see it, and approve_action only once the user has explicitly answered it.`,
+    );
+  }
+  return new ToolError(
+    'conversation_busy',
+    `Conversation ${conversationId} is still working on its last message. Use get_reply to read the reply when it is done.`,
+  );
+}
+
+/**
+ * @param {{ agent: string, message: string, conversation_id?: string }} args
+ * @param {{ waitMs?: number }} [opts]
+ */
+async function askAgent(client, { agent, message, conversation_id } = {}, opts = {}) {
+  const { waitMs = DEFAULT_WAIT_MS } = opts;
+  let parentMessageId = NO_PARENT;
+  let agentId;
+  if (conversation_id) {
+    const status = await readStatus(client, conversation_id);
+    if (status?.active) {
+      throw busyError(conversation_id, status);
+    }
+    const messages = await readMessages(client, conversation_id);
+    const lastReply = [...messages].reverse().find((m) => !m.isCreatedByUser);
+    parentMessageId = (lastReply ?? messages[messages.length - 1]).messageId;
+    agentId = await conversationAgentId(client, conversation_id);
+  }
+  const resolved = await resolveAgent(client, agent);
+  const started = await client.json('POST', '/api/agents/chat/agents', {
+    body: {
+      text: message,
+      endpoint: 'agents',
+      agent_id: agentId ?? resolved.id,
+      ...(conversation_id ? { conversationId: conversation_id } : {}),
+      parentMessageId,
+      clientRequestId: `kmh-mcp:${randomUUID()}`,
+      generationProtocolVersion: 2,
+      isContinued: false,
+      isRegenerate: false,
+    },
+  });
+  const streamId = started?.streamId ?? started?.conversationId;
+  const conversationId = started?.conversationId ?? streamId;
+  const createdAt =
+    started?.generationCreatedAt != null
+      ? `generationCreatedAt=${started.generationCreatedAt}&`
+      : '';
+  return followStream(
+    client,
+    `/api/agents/chat/stream/${enc(streamId)}?${createdAt}generationProtocolVersion=2`,
+    conversationId,
+    { waitMs },
+  );
+}
+
+/** A snapshot of where a conversation's latest run stands. */
+async function getReply(client, { conversation_id } = {}) {
+  const status = await readStatus(client, conversation_id);
+  if (status?.active) {
+    if (status.status === 'requires_action' && status.pendingAction) {
+      return approvalResult(conversation_id, status.pendingAction);
+    }
+    return { status: 'running', conversation_id };
+  }
+  const messages = await readMessages(client, conversation_id);
+  if (status?.status === 'error' || status?.status === 'aborted') {
+    const last = messages[messages.length - 1];
+    const reply = last && !last.isCreatedByUser ? textOf(last) : '';
+    return {
+      status: 'error',
+      conversation_id,
+      error: status.status === 'aborted' ? STOPPED_MESSAGE : FAILED_MESSAGE,
+      ...(reply ? { reply } : {}),
+    };
+  }
+  return replyResult(conversation_id, messages);
+}
+
+/**
+ * Pass on the person's explicit decision for a paused action. Only the caller,
+ * relaying the person's own yes or no, ever reaches this.
+ * @param {{ conversation_id: string, action_id: string, decision: 'approve'|'decline' }} args
+ * @param {{ waitMs?: number }} [opts]
+ */
+async function approveAction(client, { conversation_id, action_id, decision } = {}, opts = {}) {
+  const { waitMs = DEFAULT_WAIT_MS } = opts;
+  if (decision !== 'approve' && decision !== 'decline') {
+    throw new ToolError('invalid_decision', 'decision must be "approve" or "decline".');
+  }
+  const status = await readStatus(client, conversation_id);
+  const action = status?.active ? status.pendingAction : null;
+  if (!action || action.actionId !== action_id) {
+    throw new ToolError('action_expired', EXPIRED_MESSAGE);
+  }
+  if (action.payload?.type !== 'tool_approval') {
+    return approvalResult(conversation_id, action);
+  }
+  const { action_requests = [], review_configs = [] } = action.payload;
+  const toolCallIds = [
+    ...new Set([...action_requests, ...review_configs].map((r) => r?.tool_call_id).filter(Boolean)),
+  ];
+  const verdict = decision === 'approve' ? 'approve' : 'reject';
+  const agentId = await conversationAgentId(client, conversation_id);
+  try {
+    await client.json('POST', '/api/agents/chat/resume', {
+      body: {
+        conversationId: conversation_id,
+        actionId: action_id,
+        endpoint: 'agents',
+        agent_id: agentId,
+        decisions: toolCallIds.map((id) => ({ tool_call_id: id, decision: verdict })),
+      },
+    });
+  } catch (err) {
+    if (err instanceof LibreError && (err.status === 404 || err.status === 409)) {
+      throw new ToolError('action_expired', EXPIRED_MESSAGE);
+    }
+    throw err;
+  }
+  return followStream(
+    client,
+    `/api/agents/chat/stream/${enc(conversation_id)}?resume=true&generationProtocolVersion=2`,
+    conversation_id,
+    { waitMs, decidedActionId: action_id },
+  );
+}
+
+module.exports = { askAgent, getReply, approveAction, APPROVAL_INSTRUCTION };

@@ -159,6 +159,42 @@ describe('libre loopback client', () => {
     expect(fetch.mock.calls[0][1].headers.Accept).toBe('text/event-stream');
   });
 
+  it('stream passes the AbortSignal to fetch and ends cleanly when aborted', async () => {
+    const enc = new TextEncoder();
+    const { client, fetch } = make(
+      async (_url, init) =>
+        new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(enc.encode('data: {"a":1}\n\n'));
+              init.signal.addEventListener('abort', () =>
+                c.error(new DOMException('aborted', 'AbortError')),
+              );
+            },
+          }),
+          { status: 200 },
+        ),
+    );
+    const controller = new AbortController();
+    const it = client.stream('/s', { signal: controller.signal })[Symbol.asyncIterator]();
+    expect(await it.next()).toEqual({ done: false, value: { event: 'message', data: { a: 1 } } });
+    const pendingNext = it.next();
+    controller.abort();
+    await expect(pendingNext).resolves.toEqual({ done: true, value: undefined });
+    expect(fetch.mock.calls[0][1].signal).toBe(controller.signal);
+  });
+
+  it('stream ends cleanly when aborted before the response arrives', async () => {
+    const controller = new AbortController();
+    controller.abort();
+    const { client } = make(async (_url, init) => {
+      init.signal.throwIfAborted();
+      return new Response('', { status: 200 });
+    });
+    const it = client.stream('/s', { signal: controller.signal })[Symbol.asyncIterator]();
+    await expect(it.next()).resolves.toEqual({ done: true, value: undefined });
+  });
+
   it('stream throws LibreError on a non-2xx open', async () => {
     const { client } = make(async () => jsonRes({ error: 'nope' }, 403));
     const it = client.stream('/s')[Symbol.asyncIterator]();

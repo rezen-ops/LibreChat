@@ -193,27 +193,46 @@ function createLibreClient({
     throw new LibreError(`Too many pages listing ${path}`, { code: 'libre_too_many_pages' });
   }
 
-  /** Yields { event, data } per SSE frame. Error frames are yielded, not thrown. */
-  async function* stream(path) {
-    const res = await fetchImpl(url(path), {
-      method: 'GET',
-      headers: headers({ Accept: 'text/event-stream' }),
-    });
+  /**
+   * Yields { event, data } per SSE frame. Error frames are yielded, not thrown.
+   * Aborting `signal` ends the iteration quietly (no more frames, no throw).
+   */
+  async function* stream(path, { signal } = {}) {
+    let res;
+    try {
+      res = await fetchImpl(url(path), {
+        method: 'GET',
+        headers: headers({ Accept: 'text/event-stream' }),
+        ...(signal ? { signal } : {}),
+      });
+    } catch (err) {
+      if (signal?.aborted) {
+        return;
+      }
+      throw err;
+    }
     if (!res.ok) {
       throw await failFromResponse(res);
     }
     const decoder = new TextDecoder();
     let buffer = '';
-    for await (const chunk of res.body) {
-      buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
-      const { frames, rest } = splitFrames(buffer);
-      buffer = rest;
-      for (const raw of frames) {
-        const frame = parseFrame(raw);
-        if (frame) {
-          yield frame;
+    try {
+      for await (const chunk of res.body) {
+        buffer += typeof chunk === 'string' ? chunk : decoder.decode(chunk, { stream: true });
+        const { frames, rest } = splitFrames(buffer);
+        buffer = rest;
+        for (const raw of frames) {
+          const frame = parseFrame(raw);
+          if (frame) {
+            yield frame;
+          }
         }
       }
+    } catch (err) {
+      if (signal?.aborted) {
+        return;
+      }
+      throw err;
     }
     const tail = parseFrame(buffer.replace(/\r\n/g, '\n'));
     if (tail) {
