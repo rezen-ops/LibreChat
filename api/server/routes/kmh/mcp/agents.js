@@ -298,6 +298,50 @@ async function shareAgent(client, ref, shared) {
   return { shared };
 }
 
+const COPIED_FIELDS = [
+  'instructions',
+  'provider',
+  'model',
+  'model_parameters',
+  'skills',
+  'skills_enabled',
+  'skills_scope',
+  'tools',
+  'category',
+  'conversation_starters',
+];
+
+/**
+ * The fields to copy from `from_agent`. `/expanded` needs EDIT; a caller who
+ * can only view the agent gets what the plain read already shows them, and
+ * that has to be enough for a real copy.
+ */
+async function copySource(client, ref) {
+  const { id } = await resolveAgent(client, ref);
+  let from;
+  try {
+    from = await expanded(client, id);
+  } catch (err) {
+    if (!(err instanceof LibreError && err.status === 403)) {
+      throw err;
+    }
+    from = await client.json('GET', agentPath(id));
+    if (!from?.instructions || !from.model || !from.provider) {
+      throw new ToolError(
+        'from_agent_not_editable',
+        'You need edit access to copy this agent; ask its owner or an admin.',
+      );
+    }
+  }
+  const base = {};
+  for (const f of COPIED_FIELDS) {
+    if (from[f] !== undefined && from[f] !== null) {
+      base[f] = from[f];
+    }
+  }
+  return base;
+}
+
 async function createAgent(client, input) {
   if (!input?.name) {
     throw new ToolError('invalid_input', 'An agent needs a name.');
@@ -305,26 +349,7 @@ async function createAgent(client, input) {
   const dropped = [];
   const [catalogue, known] = await Promise.all([skillCatalogue(client), knownServers(client)]);
 
-  let base = {};
-  if (input.from_agent) {
-    const from = await expanded(client, (await resolveAgent(client, input.from_agent)).id);
-    for (const f of [
-      'instructions',
-      'provider',
-      'model',
-      'model_parameters',
-      'skills',
-      'skills_enabled',
-      'skills_scope',
-      'tools',
-      'category',
-      'conversation_starters',
-    ]) {
-      if (from[f] !== undefined && from[f] !== null) {
-        base[f] = from[f];
-      }
-    }
-  }
+  const base = input.from_agent ? await copySource(client, input.from_agent) : {};
 
   const payload = { ...base, name: input.name };
   for (const f of ['description', 'instructions', 'category']) {
@@ -351,16 +376,21 @@ async function createAgent(client, input) {
   payload.tools = payload.tools ?? [];
 
   const created = await client.json('POST', '/api/agents', { body: payload });
-  const after = await expanded(client, created.id);
-  dropped.push(
-    ...missing({
-      skillIds: input.skills !== undefined ? (payload.skills ?? []) : [],
-      tools: payload.tools,
-      after,
-      byId: catalogue.byId,
-    }),
-  );
-  // The agent exists now: a failed share must not hide it, or a retry duplicates it.
+  // The agent exists now: no later failure may hide it, or a retry duplicates it.
+  let readBackError;
+  try {
+    const after = await expanded(client, created.id);
+    dropped.push(
+      ...missing({
+        skillIds: input.skills !== undefined ? (payload.skills ?? []) : [],
+        tools: payload.tools,
+        after,
+        byId: catalogue.byId,
+      }),
+    );
+  } catch (err) {
+    readBackError = err.message;
+  }
   let shareError;
   try {
     await shareAgent(client, created, input.shared !== false);
@@ -376,6 +406,7 @@ async function createAgent(client, input) {
   return {
     agent,
     dropped: uniq(dropped),
+    ...(readBackError && { read_back_error: readBackError }),
     ...(shareError && { share_error: shareError }),
   };
 }

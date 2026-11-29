@@ -130,6 +130,100 @@ describe('createAgent', () => {
     expect(body.tool_resources).toBeUndefined();
   });
 
+  describe('from an agent the caller can only view (/expanded is 403)', () => {
+    const forbidden = () => {
+      throw new LibreError('Forbidden', { status: 403 });
+    };
+    const viewOnly = (over = {}) => ({
+      _id: 'mongoT',
+      id: 'agent_t',
+      name: 'KMH Template',
+      description: 'the template',
+      conversation_starters: ['hi'],
+      provider: 'anthropic',
+      model: 'claude-sonnet',
+      model_parameters: { temperature: 0.4 },
+      ...over,
+    });
+
+    it('copies what the plain read returns when it has instructions, model and provider', async () => {
+      const plain = viewOnly({
+        instructions: 'be brief',
+        skills: ['sk2'],
+        skills_enabled: true,
+        skills_scope: 'selected',
+        tools: ['sys__all__sys_mcp_klaviyo-x'],
+        category: 'tpl',
+      });
+      const c = fakeClient(
+        routes({ 'GET /api/agents/agent_t': plain, 'GET /api/agents/agent_t/expanded': forbidden }),
+        { '/api/agents': [{ id: 'agent_t', name: 'KMH Template' }], '/api/skills': skills },
+      );
+      const res = await createAgent(c, { name: 'Arrowhead', from_agent: 'KMH Template' });
+      expect(c.sent['POST /api/agents']).toEqual({
+        name: 'Arrowhead',
+        instructions: 'be brief',
+        provider: 'anthropic',
+        model: 'claude-sonnet',
+        model_parameters: { temperature: 0.4 },
+        skills: ['sk2'],
+        skills_enabled: true,
+        skills_scope: 'selected',
+        tools: ['sys__all__sys_mcp_klaviyo-x'],
+        category: 'tpl',
+        conversation_starters: ['hi'],
+      });
+      expect(res.agent.id).toBe('agent_new');
+    });
+
+    it('refuses with from_agent_not_editable when the plain read has no instructions', async () => {
+      const c = fakeClient(
+        routes({
+          'GET /api/agents/agent_t': viewOnly(),
+          'GET /api/agents/agent_t/expanded': forbidden,
+        }),
+        { '/api/agents': [{ id: 'agent_t', name: 'KMH Template' }], '/api/skills': skills },
+      );
+      await expect(
+        createAgent(c, { name: 'Arrowhead', from_agent: 'KMH Template' }),
+      ).rejects.toMatchObject({
+        code: 'from_agent_not_editable',
+        message: 'You need edit access to copy this agent; ask its owner or an admin.',
+      });
+      expect(c.calls).not.toContain('POST /api/agents');
+    });
+
+    it('refuses when the plain read lacks the model or provider', async () => {
+      const c = fakeClient(
+        routes({
+          'GET /api/agents/agent_t': viewOnly({ instructions: 'x', provider: undefined }),
+          'GET /api/agents/agent_t/expanded': forbidden,
+        }),
+        { '/api/skills': skills },
+      );
+      await expect(
+        createAgent(c, { name: 'Arrowhead', from_agent: 'agent_t' }),
+      ).rejects.toMatchObject({ code: 'from_agent_not_editable' });
+      expect(c.calls).not.toContain('POST /api/agents');
+    });
+  });
+
+  it('returns the created agent with read_back_error when the first read-back fails', async () => {
+    const c = fakeClient(
+      routes({
+        'GET /api/agents/agent_new/expanded': () => {
+          throw new LibreError('boom', { status: 500 });
+        },
+      }),
+      { '/api/skills': skills },
+    );
+    const res = await createAgent(c, { name: 'Arrowhead' });
+    expect(c.calls.filter((k) => k === 'POST /api/agents')).toHaveLength(1);
+    expect(res.agent).toMatchObject({ id: 'agent_new', name: 'Arrowhead' });
+    expect(res.read_back_error).toBe('boom');
+    expect(res.dropped).toEqual([]);
+  });
+
   it('reports unknown skills and servers as dropped and keeps them out of the payload', async () => {
     const c = fakeClient(routes(), { '/api/skills': skills });
     const res = await createAgent(c, {
