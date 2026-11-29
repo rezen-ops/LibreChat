@@ -278,7 +278,7 @@ async function mongoIdOf(client, agent) {
 }
 
 async function shareAgent(client, ref, shared) {
-  const agent = await resolveAgent(client, ref);
+  const agent = typeof ref === 'object' ? ref : await resolveAgent(client, ref);
   const roles = await client.json('GET', '/api/permissions/agent/roles');
   const list = Array.isArray(roles) ? roles : (roles?.roles ?? roles?.data ?? []);
   const viewer = list.find((r) => String(r.accessRoleId ?? r.id ?? '').endsWith('viewer'));
@@ -337,6 +337,8 @@ async function createAgent(client, input) {
   if (payload.skills?.length) {
     payload.skills_enabled = true;
     payload.skills_scope = 'selected';
+  } else if (input.skills !== undefined) {
+    payload.skills_enabled = false;
   }
   if (input.mcp_servers !== undefined) {
     const add = resolveServers(input.mcp_servers, known, dropped);
@@ -354,8 +356,18 @@ async function createAgent(client, input) {
       byId: catalogue.byId,
     }),
   );
-  await shareAgent(client, created.id, input.shared !== false);
-  return { agent: await getAgent(client, created.id), dropped: uniq(dropped) };
+  // The agent exists now: a failed share must not hide it, or a retry duplicates it.
+  let shareError;
+  try {
+    await shareAgent(client, created, input.shared !== false);
+  } catch (err) {
+    shareError = err.message;
+  }
+  return {
+    agent: await getAgent(client, created.id),
+    dropped: uniq(dropped),
+    ...(shareError && { share_error: shareError }),
+  };
 }
 
 async function updateAgent(client, ref, input = {}) {
@@ -384,7 +396,7 @@ async function updateAgent(client, ref, input = {}) {
   let skillIds = [];
   if (touchesSkills) {
     const start = input.skills !== undefined ? [] : (cur.skills ?? []).map(String);
-    const removeIds = resolveSkills(input.remove_skills, catalogue, []);
+    const removeIds = resolveSkills(input.remove_skills, catalogue, dropped);
     skillIds = uniq([
       ...start,
       ...resolveSkills(input.skills, catalogue, dropped),
@@ -408,6 +420,11 @@ async function updateAgent(client, ref, input = {}) {
       known,
       dropped,
     );
+    for (const s of input.remove_mcp_servers ?? []) {
+      if (!known.has(s) && !current.includes(s)) {
+        dropped.push(`mcp_server:${s}`);
+      }
+    }
     const remove = [
       ...(replaced ? current.filter((s) => !wanted.includes(s)) : []),
       ...(input.remove_mcp_servers ?? []),
@@ -447,14 +464,19 @@ async function updateAgent(client, ref, input = {}) {
       changes[f] = { before: before[f], after: now[f] };
     }
   }
+  let shareError;
   if (input.shared !== undefined) {
-    const was = await isShared(client, await mongoIdOf(client, cur));
-    if (was !== input.shared) {
-      await shareAgent(client, found.id, input.shared);
-      changes.shared = { before: was, after: input.shared };
+    try {
+      const was = await isShared(client, await mongoIdOf(client, cur));
+      if (was !== input.shared) {
+        await shareAgent(client, cur, input.shared);
+        changes.shared = { before: was, after: input.shared };
+      }
+    } catch (err) {
+      shareError = err.message;
     }
   }
-  return { changes, dropped: uniq(dropped) };
+  return { changes, dropped: uniq(dropped), ...(shareError && { share_error: shareError }) };
 }
 
 async function deleteAgent(client, ref, confirmName) {

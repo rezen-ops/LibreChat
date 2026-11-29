@@ -156,6 +156,36 @@ describe('createAgent', () => {
     expect(res.dropped).toEqual(['skill:kmh-brand-voice', 'mcp_server:klaviyo-arrowhead']);
   });
 
+  it('returns the created agent with share_error when sharing fails', async () => {
+    const c = fakeClient(
+      routes({
+        'PUT /api/permissions/agent/mongoNew': () => {
+          throw new LibreError('denied', { status: 403 });
+        },
+      }),
+      { '/api/skills': skills },
+    );
+    const res = await createAgent(c, { name: 'Arrowhead' });
+    expect(res.agent.id).toBe('agent_new');
+    expect(res.share_error).toBe('denied');
+  });
+
+  it('disables skills when from_agent has them and skills is []', async () => {
+    const template = {
+      id: 'agent_t',
+      _id: 'mongoT',
+      name: 'T',
+      skills: ['sk2'],
+      skills_enabled: true,
+    };
+    const c = fakeClient(
+      routes({ 'GET /api/agents/agent_t': template, 'GET /api/agents/agent_t/expanded': template }),
+      { '/api/skills': skills },
+    );
+    await createAgent(c, { name: 'Arrowhead', from_agent: 'agent_t', skills: [] });
+    expect(c.sent['POST /api/agents']).toMatchObject({ skills: [], skills_enabled: false });
+  });
+
   it('honours shared:false', async () => {
     const c = fakeClient(routes(), { '/api/skills': skills });
     await createAgent(c, { name: 'Arrowhead', shared: false });
@@ -171,7 +201,7 @@ describe('updateAgent', () => {
     _id: 'mongo1',
     name: 'Arrowhead',
     instructions: 'x',
-    tools: ['file_search', 'sys__all__sys_mcp_klaviyo-arrowhead'],
+    tools: ['file_search', 'foo_mcp_klaviyo-arrowhead', 'sys__all__sys_mcp_klaviyo-arrowhead'],
     skills: ['sk1'],
     ...over,
   });
@@ -197,11 +227,21 @@ describe('updateAgent', () => {
 
   it('appends a server to the existing tools', async () => {
     const c = setup(() => ({
-      tools: ['file_search', 'sys__all__sys_mcp_klaviyo-arrowhead', 'sys__all__sys_mcp_klaviyo-x'],
+      tools: [
+        'file_search',
+        'foo_mcp_klaviyo-arrowhead',
+        'sys__all__sys_mcp_klaviyo-arrowhead',
+        'sys__all__sys_mcp_klaviyo-x',
+      ],
     }));
     const res = await updateAgent(c, 'agent_1', { add_mcp_servers: ['klaviyo-x'] });
     expect(c.sent['PATCH /api/agents/agent_1']).toEqual({
-      tools: ['file_search', 'sys__all__sys_mcp_klaviyo-arrowhead', 'sys__all__sys_mcp_klaviyo-x'],
+      tools: [
+        'file_search',
+        'foo_mcp_klaviyo-arrowhead',
+        'sys__all__sys_mcp_klaviyo-arrowhead',
+        'sys__all__sys_mcp_klaviyo-x',
+      ],
     });
     expect(res.changes.mcp_servers).toEqual({
       before: ['klaviyo-arrowhead'],
@@ -253,6 +293,31 @@ describe('updateAgent', () => {
     expect(c.sent['PUT /api/permissions/agent/mongo1'].removed).toEqual([
       { type: 'role', id: 'USER' },
     ]);
+  });
+
+  it('keeps applied changes and reports share_error when sharing fails', async () => {
+    const c = setup();
+    c.json.mockImplementationOnce(c.json.getMockImplementation());
+    const base = c.json.getMockImplementation();
+    c.json.mockImplementation(async (m, p, o) => {
+      if (m === 'PUT') {
+        throw new LibreError('denied', { status: 403 });
+      }
+      return base(m, p, o);
+    });
+    const res = await updateAgent(c, 'agent_1', { name: 'Renamed', shared: false });
+    expect(c.sent['PATCH /api/agents/agent_1']).toEqual({ name: 'Renamed' });
+    expect(res.share_error).toBe('denied');
+    expect(res.changes.shared).toBeUndefined();
+  });
+
+  it('reports unknown names in remove lists as dropped', async () => {
+    const c = setup();
+    const res = await updateAgent(c, 'agent_1', {
+      remove_skills: ['nope'],
+      remove_mcp_servers: ['ghost'],
+    });
+    expect(res.dropped).toEqual(['skill:nope', 'mcp_server:ghost']);
   });
 
   it('leaves sharing alone when it already matches', async () => {
