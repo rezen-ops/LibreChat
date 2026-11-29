@@ -24,6 +24,8 @@ const { TOOLS } = require('./tools');
 const AUDIT_COLLECTION = 'kmh_mcp_audit';
 const BODY_LIMIT = '15mb';
 const RUN_ERROR = 'run_error';
+/** Tools that take `shared`, which only a role with the share power may set. */
+const SHARED_FIELD_TOOLS = new Set(['create_agent', 'update_agent']);
 
 const rpcError = (code, message) => ({ jsonrpc: '2.0', error: { code, message }, id: null });
 
@@ -135,9 +137,27 @@ function buildServer({ roles, audit, ctx, label }) {
           return textResult(text, true);
         }
 
+        // Sharing is the share power: without it, create/update can't set shared.
+        let input = args;
+        if (SHARED_FIELD_TOOLS.has(tool.name) && !can(roles, user.role, 'share_agent')) {
+          if (args.shared !== undefined) {
+            const text = `Your role (${user.role ?? 'none'}) can't change sharing, so ${tool.name} can't take shared. Ask an admin.`;
+            await record({
+              ...agentOf(tool, args),
+              ...details(args),
+              outcome: 'denied',
+              error: text,
+            });
+            return textResult(text, true);
+          }
+          if (tool.name === 'create_agent') {
+            input = { ...args, shared: false };
+          }
+        }
+
         let result;
         try {
-          result = await tool.handler(args, ctx);
+          result = await tool.handler(input, ctx);
         } catch (err) {
           if (!(err instanceof ToolError) && !(err instanceof LibreError)) {
             logger.error(`[kmh-mcp] ${tool.name} failed`, err);
@@ -199,12 +219,12 @@ async function initialize({ roles, audit, makeClient = createLibreClient } = {})
 
   const router = express.Router();
 
-  // The key is checked from headers alone, before any body is parsed.
+  // The key and the role's REMOTE_AGENTS check need only headers: both run before the body is parsed.
   router.post(
     '/',
     requireApiKey,
-    express.json({ limit: BODY_LIMIT }),
     checkRemoteAgents,
+    express.json({ limit: BODY_LIMIT }),
     async (req, res) => {
       const ctx = {
         user: req.user,

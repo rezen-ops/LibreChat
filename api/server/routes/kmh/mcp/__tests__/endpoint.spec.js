@@ -51,8 +51,13 @@ const stratosAction = {
 
 /** routes: "METHOD path" -> value | Error; streams: path -> frames. */
 function fakeClient({ routes = {}, streams = {} } = {}) {
+  const sent = {};
   return {
-    json: jest.fn(async (method, path) => {
+    sent,
+    json: jest.fn(async (method, path, opts) => {
+      if (opts?.body !== undefined) {
+        sent[`${method} ${path}`] = opts.body;
+      }
       const hit = routes[`${method} ${path}`];
       if (hit === undefined) {
         throw new LibreError(`no route ${method} ${path}`, { status: 404 });
@@ -77,12 +82,12 @@ const STARTED = { streamId: 'c1', conversationId: 'c1', generationCreatedAt: 111
 const STREAM_C1 = '/api/agents/chat/stream/c1?generationCreatedAt=111&generationProtocolVersion=2';
 const msg = (data) => ({ event: 'message', data });
 
-function setup(client = fakeClient()) {
+function setup(client = fakeClient(), { roles: roleMap = roles } = {}) {
   const audit = { record: jest.fn().mockResolvedValue(undefined) };
   const makeClient = jest.fn(() => client);
   const build = async () => {
     const app = express();
-    app.use('/mcp', await initialize({ roles, audit, makeClient }));
+    app.use('/mcp', await initialize({ roles: roleMap, audit, makeClient }));
     return app;
   };
   return { audit, makeClient, client, build };
@@ -100,6 +105,47 @@ const callTool = (app, name, args, key) =>
   rpc(app, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, key);
 
 const textOf = (res) => res.body.result.content[0].text;
+
+/**
+ * Declares a 16 MB body but sends only its first bytes, then waits for an
+ * answer: a status here proves the server answered before reading the body.
+ * (Sending the whole body races the server closing the socket: ECONNRESET.)
+ */
+function statusBeforeBody(app, key) {
+  const http = require('http');
+  return new Promise((resolve, reject) => {
+    const server = app.listen(0, '127.0.0.1', () => {
+      const done = (value) => {
+        clearTimeout(timer);
+        req.destroy();
+        server.close();
+        resolve(value);
+      };
+      const timer = setTimeout(() => done('no answer before the body'), 2000);
+      const req = http.request({
+        host: '127.0.0.1',
+        port: server.address().port,
+        method: 'POST',
+        path: '/mcp',
+        headers: {
+          Accept: ACCEPT,
+          'Content-Type': 'application/json',
+          'Content-Length': 16 * 1024 * 1024,
+          ...(key ? { Authorization: `Bearer ${key}` } : {}),
+        },
+      });
+      req.on('response', (res) => done(res.statusCode));
+      req.on('error', (err) => {
+        clearTimeout(timer);
+        server.close();
+        reject(err);
+      });
+      req.write(
+        '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{"base64":"AAAA',
+      );
+    });
+  });
+}
 
 beforeEach(() => {
   db.validateAgentApiKey.mockImplementation(async (key) =>
@@ -480,15 +526,72 @@ describe('POST /mcp', () => {
     expect(tooBig.body.error).toMatchObject({ code: -32600 });
   });
 
+  it('checks REMOTE_AGENTS before parsing the body: a 16 MB POST without it gets 403', async () => {
+    const { build } = setup();
+    expect(await statusBeforeBody(await build(), 'key-ecom')).toBe(403);
+  });
+
+  describe('a role with create and update but not share', () => {
+    const noShare = parseRoles('USER: [read, ask, create, update, files]\n');
+    const NEW = { id: 'agent_new', _id: 'mn', name: 'Fresh', tools: [] };
+    const createRoutes = {
+      'GET /api/config': {
+        modelSpecs: {
+          list: [{ name: 'smart', default: true, preset: { model: 'm', endpoint: 'e' } }],
+        },
+      },
+      'GET /api/mcp/tools': { servers: {} },
+      'POST /api/agents': { id: 'agent_new', _id: 'mn' },
+      'GET /api/agents/agent_new': NEW,
+      'GET /api/agents/agent_new/expanded': NEW,
+      'GET /api/permissions/agent/mn': { principals: [] },
+      'GET /api/permissions/agent/roles': [{ accessRoleId: 'agent_viewer' }],
+      'PUT /api/permissions/agent/mn': {},
+    };
+
+    it('create_agent defaults to not shared', async () => {
+      const client = fakeClient({ routes: createRoutes });
+      const { build, audit } = setup(client, { roles: noShare });
+      const res = await callTool(await build(), 'create_agent', { name: 'Fresh' });
+      expect(res.body.result.isError).toBeFalsy();
+      expect(client.sent['PUT /api/permissions/agent/mn']).toEqual({
+        updated: [{ type: 'role', id: 'ADMIN', accessRoleId: 'agent_viewer' }],
+        removed: [],
+      });
+      expect(audit.record.mock.calls[0][0]).toMatchObject({ outcome: 'ok' });
+    });
+
+    it.each([
+      ['create_agent', { name: 'Fresh', shared: true }],
+      ['create_agent', { name: 'Fresh', shared: false }],
+      ['update_agent', { agent: 'agent_1', shared: true }],
+    ])('%s with an explicit shared is denied and audited', async (tool, args) => {
+      const client = fakeClient({ routes: createRoutes });
+      const { build, audit } = setup(client, { roles: noShare });
+      const res = await callTool(await build(), tool, args);
+      expect(res.body.result.isError).toBe(true);
+      expect(textOf(res)).toBe(
+        `Your role (USER) can't change sharing, so ${tool} can't take shared. Ask an admin.`,
+      );
+      expect(client.json).not.toHaveBeenCalled();
+      expect(audit.record.mock.calls[0][0]).toMatchObject({ tool, outcome: 'denied' });
+    });
+
+    it('a role with share keeps the shared default and may pass shared', async () => {
+      const client = fakeClient({ routes: createRoutes });
+      const { build } = setup(client);
+      const res = await callTool(await build(), 'create_agent', { name: 'Fresh', shared: true });
+      expect(res.body.result.isError).toBeFalsy();
+      expect(client.sent['PUT /api/permissions/agent/mn'].updated.map((g) => g.id)).toEqual([
+        'USER',
+        'ADMIN',
+      ]);
+    });
+  });
+
   it('checks the key before parsing the body: an unauthenticated 16 MB POST gets 401', async () => {
     const { build } = setup();
-    const res = await callTool(
-      await build(),
-      'add_agent_file',
-      { agent: 'agent_1', filename: 'huge.pdf', base64: 'A'.repeat(16 * 1024 * 1024) },
-      null,
-    );
-    expect(res.status).toBe(401);
+    expect(await statusBeforeBody(await build(), null)).toBe(401);
   });
 
   it('answers 400 JSON-RPC to an authenticated body that is not JSON', async () => {
