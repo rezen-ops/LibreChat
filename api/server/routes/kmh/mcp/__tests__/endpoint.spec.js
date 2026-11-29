@@ -20,9 +20,15 @@ const USERS = {
   'key-user': { _id: 'u-user', email: 'user@kmh.test', role: 'USER' },
   'key-admin': { _id: 'u-admin', email: 'admin@kmh.test', role: 'ADMIN' },
   'key-ecom': { _id: 'u-ecom', email: 'ecom@kmh.test', role: 'ECOMMERCE' },
+  'key-other': { _id: 'u-other', email: 'other@kmh.test', role: 'GUEST' },
 };
 const REMOTE_USE = { permissions: { REMOTE_AGENTS: { USE: true } } };
-const ROLES = { USER: REMOTE_USE, ADMIN: REMOTE_USE, ECOMMERCE: { permissions: {} } };
+const ROLES = {
+  USER: REMOTE_USE,
+  ADMIN: REMOTE_USE,
+  GUEST: REMOTE_USE,
+  ECOMMERCE: { permissions: {} },
+};
 
 const roles = parseRoles(
   'ADMIN: [read, ask, create, update, files, share, delete]\nUSER: [read, ask, create, update, files, share]\n',
@@ -269,7 +275,48 @@ describe('POST /mcp', () => {
     expect(audit.record.mock.calls[0][0]).toMatchObject({
       tool: 'get_reply',
       outcome: 'error',
-      error: 'The agent run ended with an error.',
+      error: 'run_error',
+    });
+  });
+
+  it('never audits the agent text of a saved errored reply', async () => {
+    const client = fakeClient({
+      routes: {
+        'GET /api/agents/chat/status/c1': { active: false },
+        'GET /api/messages/c1': [
+          { messageId: 'm1', isCreatedByUser: true },
+          {
+            messageId: 'r1',
+            isCreatedByUser: false,
+            error: true,
+            content: [{ type: 'text', text: 'Partial agent output' }],
+          },
+        ],
+      },
+    });
+    const { build, audit } = setup(client);
+    const res = await callTool(await build(), 'get_reply', { conversation_id: 'c1' });
+    expect(res.body.result.isError).toBe(true);
+    expect(textOf(res)).toContain('Partial agent output');
+    const row = audit.record.mock.calls[0][0];
+    expect(row).toMatchObject({ outcome: 'error', error: 'run_error' });
+    expect(JSON.stringify(row)).not.toContain('Partial agent output');
+  });
+
+  it('records the action and decision on a denied approve_action', async () => {
+    const { build, audit } = setup();
+    const res = await callTool(
+      await build(),
+      'approve_action',
+      { conversation_id: 'c1', action_id: 'act_1', decision: 'approve' },
+      'key-other',
+    );
+    expect(res.body.result.isError).toBe(true);
+    expect(audit.record.mock.calls[0][0]).toMatchObject({
+      role: 'GUEST',
+      outcome: 'denied',
+      actionId: 'act_1',
+      decision: 'approve',
     });
   });
 
@@ -356,7 +403,29 @@ describe('POST /mcp', () => {
     expect(tooBig.body.error).toMatchObject({ code: -32600 });
   });
 
-  it.each(['get', 'delete'])('answers 405 to %s', async (method) => {
+  it('checks the key before parsing the body: an unauthenticated 16 MB POST gets 401', async () => {
+    const { build } = setup();
+    const res = await callTool(
+      await build(),
+      'add_agent_file',
+      { agent: 'agent_1', filename: 'huge.bin', base64: 'A'.repeat(16 * 1024 * 1024) },
+      null,
+    );
+    expect(res.status).toBe(401);
+  });
+
+  it('answers 400 JSON-RPC to an authenticated body that is not JSON', async () => {
+    const { build } = setup();
+    const res = await request(await build())
+      .post('/mcp')
+      .set('Authorization', 'Bearer key-user')
+      .set('Content-Type', 'application/json')
+      .send('{not json');
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatchObject({ code: -32700 });
+  });
+
+  it.each(['get', 'delete', 'put', 'patch'])('answers 405 to %s', async (method) => {
     const { build } = setup();
     const res = await request(await build())
       [method]('/mcp')

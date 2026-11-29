@@ -23,6 +23,7 @@ const { TOOLS } = require('./tools');
 
 const AUDIT_COLLECTION = 'kmh_mcp_audit';
 const BODY_LIMIT = '15mb';
+const RUN_ERROR = 'run_error';
 
 const rpcError = (code, message) => ({ jsonrpc: '2.0', error: { code, message }, id: null });
 
@@ -128,7 +129,12 @@ function buildServer({ roles, audit, ctx, label }) {
 
         if (!can(roles, user.role, tool.name)) {
           const text = `Your role (${user.role ?? 'none'}) can't use ${tool.name}. Ask an admin.`;
-          await record({ ...agentOf(tool, args), outcome: 'denied', error: text });
+          await record({
+            ...agentOf(tool, args),
+            ...details(args),
+            outcome: 'denied',
+            error: text,
+          });
           return textResult(text, true);
         }
 
@@ -144,12 +150,13 @@ function buildServer({ roles, audit, ctx, label }) {
           return textResult(text, true);
         }
 
+        // A failed run's error can be the agent's own partial text: audit a fixed code only.
         const failed = result?.status === 'error';
         await record({
           ...agentOf(tool, args, result),
           ...details(args, result),
           outcome: failed ? 'error' : 'ok',
-          ...(failed ? { error: result.error ?? 'error' } : {}),
+          ...(failed ? { error: RUN_ERROR } : {}),
         });
         return textResult(resultText(result), failed);
       },
@@ -190,10 +197,11 @@ async function initialize({ roles, audit, makeClient = createLibreClient } = {})
 
   const router = express.Router();
 
+  // The key is checked from headers alone, before any body is parsed.
   router.post(
     '/',
-    express.json({ limit: BODY_LIMIT }),
     requireApiKey,
+    express.json({ limit: BODY_LIMIT }),
     checkRemoteAgents,
     async (req, res) => {
       const ctx = {
@@ -207,8 +215,8 @@ async function initialize({ roles, audit, makeClient = createLibreClient } = {})
         enableJsonResponse: true,
       });
       res.on('close', () => {
-        transport.close();
-        server.close();
+        transport.close().catch((err) => logger.warn('[kmh-mcp] transport close failed', err));
+        server.close().catch((err) => logger.warn('[kmh-mcp] server close failed', err));
       });
       try {
         await server.connect(transport);
@@ -224,8 +232,7 @@ async function initialize({ roles, audit, makeClient = createLibreClient } = {})
 
   const notAllowed = (_req, res) =>
     res.status(405).set('Allow', 'POST').json(rpcError(-32000, 'Method not allowed.'));
-  router.get('/', notAllowed);
-  router.delete('/', notAllowed);
+  router.all('/', notAllowed);
 
   // Body errors (too large, bad JSON) answer here as JSON-RPC, not through the app's 500 handler.
   router.use((err, _req, res, next) => {
