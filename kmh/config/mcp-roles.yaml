@@ -1,0 +1,9 @@
+# KMH team MCP: which LibreChat role may use which MCP powers.
+#
+# Powers: read, ask, create, update, files, share, delete, act_as.
+# Each MCP tool maps to exactly one power (see api/server/routes/kmh/mcp/roles.js).
+#
+# Deny by default: a role that is not listed here has no powers, and a power
+# that is not listed for a role is refused. A malformed file stops boot.
+ADMIN: [read, ask, create, update, files, share, delete]
+USER: [read, ask, create, update, files, share]
