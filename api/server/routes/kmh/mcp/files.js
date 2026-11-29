@@ -1,0 +1,103 @@
+const crypto = require('crypto');
+const { ToolError, resolveAgent } = require('./agents');
+
+/**
+ * KMH: an agent's knowledge files (tool_resource 'file_search'), through
+ * Libre's own file routes. The upload mirrors the web UI
+ * (client/src/hooks/Files/useFileHandling.ts).
+ */
+
+const MAX_BYTES = 10 * 1024 * 1024;
+const TOOL_RESOURCE = 'file_search';
+// Flat character-class check (a grouped repeat overflows the regex stack on big input).
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+
+async function listRaw(client, agent) {
+  const files = await client.json('GET', `/api/files/agent/${encodeURIComponent(agent.id)}`);
+  return Array.isArray(files) ? files : [];
+}
+
+async function listAgentFiles(client, ref) {
+  const agent = await resolveAgent(client, ref);
+  const files = await listRaw(client, agent);
+  return files.map(({ file_id, filename, bytes }) => ({ file_id, filename, bytes }));
+}
+
+/** Strictly decode base64, checking the size from the text before allocating. */
+function decodeBase64(base64) {
+  if (
+    typeof base64 !== 'string' ||
+    base64 === '' ||
+    base64.length % 4 !== 0 ||
+    !BASE64.test(base64)
+  ) {
+    throw new ToolError('bad_base64', 'base64 is not valid base64 (standard alphabet, padded).');
+  }
+  const padding = base64.length - base64.replace(/=+$/, '').length;
+  if ((base64.length / 4) * 3 - padding > MAX_BYTES) {
+    throw tooLarge();
+  }
+  return Buffer.from(base64, 'base64');
+}
+
+function tooLarge() {
+  return new ToolError('file_too_large', 'File is larger than the 10 MB limit.');
+}
+
+async function addAgentFile(client, ref, { filename, text, base64 } = {}) {
+  if (typeof filename !== 'string' || !filename.trim()) {
+    throw new ToolError('bad_input', 'filename is required.');
+  }
+  if ((text === undefined) === (base64 === undefined)) {
+    throw new ToolError('bad_input', 'Provide exactly one of text or base64.');
+  }
+  let bytes;
+  if (base64 !== undefined) {
+    bytes = decodeBase64(base64);
+  } else {
+    if (typeof text !== 'string') {
+      throw new ToolError('bad_input', 'text must be a string.');
+    }
+    bytes = Buffer.from(text, 'utf8');
+    if (bytes.length > MAX_BYTES) {
+      throw tooLarge();
+    }
+  }
+  const agent = await resolveAgent(client, ref);
+  const fileId = crypto.randomUUID();
+  const form = new FormData();
+  form.append('endpoint', 'agents');
+  form.append('file_id', fileId);
+  form.append('agent_id', agent.id);
+  form.append('tool_resource', TOOL_RESOURCE);
+  form.append('file', new Blob([bytes]), encodeURIComponent(filename));
+  const res = await client.form('/api/files', form);
+  return { file_id: res?.file_id ?? fileId, filename: res?.filename ?? filename };
+}
+
+async function removeAgentFile(client, ref, file) {
+  const wanted = String(file ?? '').trim();
+  const agent = await resolveAgent(client, ref);
+  const files = await listRaw(client, agent);
+  let matches = files.filter((f) => f.file_id === wanted);
+  if (matches.length === 0) {
+    matches = files.filter((f) => f.filename === wanted);
+  }
+  if (matches.length === 0) {
+    throw new ToolError('file_not_found', `No knowledge file "${wanted}". Use list_agent_files.`);
+  }
+  if (matches.length > 1) {
+    const ids = matches.map((f) => f.file_id).join(', ');
+    throw new ToolError(
+      'file_ambiguous',
+      `More than one file is named "${wanted}". Retry with a file id: ${ids}`,
+    );
+  }
+  const { file_id, filepath } = matches[0];
+  await client.json('DELETE', '/api/files', {
+    body: { files: [{ file_id, filepath }], agent_id: agent.id, tool_resource: TOOL_RESOURCE },
+  });
+  return { removed: file_id };
+}
+
+module.exports = { listAgentFiles, addAgentFile, removeAgentFile };
