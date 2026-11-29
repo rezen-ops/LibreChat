@@ -170,6 +170,34 @@ describe('createAgent', () => {
     expect(res.share_error).toBe('denied');
   });
 
+  it('finds the Mongo id when the POST response and read-back lack _id', async () => {
+    const bare = { id: 'agent_new', name: 'Arrowhead' };
+    const c = fakeClient(
+      routes({
+        'POST /api/agents': bare,
+        'GET /api/agents/agent_new/expanded': bare,
+      }),
+      { '/api/skills': skills },
+    );
+    const res = await createAgent(c, { name: 'Arrowhead' });
+    expect(c.calls).toContain('PUT /api/permissions/agent/mongoNew');
+    expect(res.share_error).toBeUndefined();
+  });
+
+  it('still returns the created agent when the read-back fails', async () => {
+    const c = fakeClient(routes(), { '/api/skills': skills });
+    let n = 0;
+    const base = c.json.getMockImplementation();
+    c.json.mockImplementation(async (m, p, o) => {
+      if (m === 'GET' && p === '/api/agents/agent_new/expanded' && ++n > 1) {
+        throw new LibreError('boom', { status: 500 });
+      }
+      return base(m, p, o);
+    });
+    const res = await createAgent(c, { name: 'Arrowhead' });
+    expect(res.agent).toMatchObject({ id: 'agent_new', name: 'Arrowhead' });
+  });
+
   it('disables skills when from_agent has them and skills is []', async () => {
     const template = {
       id: 'agent_t',
@@ -297,7 +325,6 @@ describe('updateAgent', () => {
 
   it('keeps applied changes and reports share_error when sharing fails', async () => {
     const c = setup();
-    c.json.mockImplementationOnce(c.json.getMockImplementation());
     const base = c.json.getMockImplementation();
     c.json.mockImplementation(async (m, p, o) => {
       if (m === 'PUT') {

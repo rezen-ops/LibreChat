@@ -274,7 +274,11 @@ async function expanded(client, id) {
 }
 
 async function mongoIdOf(client, agent) {
-  return agent._id ?? (await client.json('GET', agentPath(agent.id)))._id;
+  const id = agent._id ?? (await client.json('GET', agentPath(agent.id)))._id;
+  if (!id) {
+    throw new ToolError('share_unavailable', `Could not find the Mongo id of ${agent.id}.`);
+  }
+  return id;
 }
 
 async function shareAgent(client, ref, shared) {
@@ -363,8 +367,14 @@ async function createAgent(client, input) {
   } catch (err) {
     shareError = err.message;
   }
+  let agent;
+  try {
+    agent = await getAgent(client, created.id);
+  } catch {
+    agent = { id: created.id, name: payload.name };
+  }
   return {
-    agent: await getAgent(client, created.id),
+    agent,
     dropped: uniq(dropped),
     ...(shareError && { share_error: shareError }),
   };
