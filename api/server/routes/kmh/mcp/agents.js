@@ -1,12 +1,15 @@
 const { LibreError } = require('./libre');
 
 /**
- * KMH: agent lookup and catalogue for the team MCP. Read half only; the write
- * tools live in the same file. Everything goes through the loopback client, so
- * Libre's own permissions decide what the caller sees.
+ * KMH: agent lookup, catalogue and writes for the team MCP. Everything goes
+ * through the loopback client, so Libre's own permissions decide what the
+ * caller sees.
  */
 
 const MCP_DELIMITER = '_mcp_';
+const MCP_ALL = 'sys__all__sys';
+const TEAM_ROLE = 'USER';
+const ADMIN_ROLE = 'ADMIN';
 
 class ToolError extends Error {
   /**
@@ -86,9 +89,13 @@ async function listSkills(client) {
   return skills.map((s) => ({ name: s.name, description: s.description ?? '' }));
 }
 
-async function listModels(client) {
+async function modelSpecs(client) {
   const config = await client.json('GET', '/api/config');
-  return (config?.modelSpecs?.list ?? []).map((s) => ({
+  return config?.modelSpecs?.list ?? [];
+}
+
+async function listModels(client) {
+  return (await modelSpecs(client)).map((s) => ({
     name: s.name,
     label: s.label ?? s.name,
     model: s.preset?.model ?? '',
@@ -167,6 +174,301 @@ async function getAgent(client, ref) {
   };
 }
 
+/* ── write half ──────────────────────────────────────────────────────────── */
+
+const agentPath = (id) => `/api/agents/${encodeURIComponent(id)}`;
+const uniq = (list) => [...new Set(list)];
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+async function skillCatalogue(client) {
+  const rows = await client.listAll('/api/skills', 'skills');
+  return {
+    byName: new Map(rows.map((s) => [s.name, String(s._id)])),
+    byId: new Map(rows.map((s) => [String(s._id), s.name])),
+  };
+}
+
+async function knownServers(client) {
+  return new Set((await listMcpServers(client)).map((s) => s.name));
+}
+
+/** The agent as the tools present it: names, not ids and tool keys. */
+function view(raw, byId) {
+  const tools = Array.isArray(raw.tools) ? raw.tools : [];
+  return {
+    name: raw.name,
+    description: raw.description ?? '',
+    instructions: raw.instructions ?? '',
+    category: raw.category ?? '',
+    model: raw.model,
+    skills: (raw.skills ?? []).map((id) => byId.get(String(id)) ?? String(id)),
+    mcp_servers: uniq(tools.map(mcpServerOf).filter(Boolean)),
+  };
+}
+
+/**
+ * Tools after applying a server change. A removed server drops every tool
+ * ending `_mcp_<server>`; an added one gets the whole-server entry.
+ */
+function applyServers(tools, add, remove) {
+  const kept = tools.filter((t) => !remove.some((s) => t.endsWith(`${MCP_DELIMITER}${s}`)));
+  return uniq([...kept, ...add.map((s) => `${MCP_ALL}${MCP_DELIMITER}${s}`)]);
+}
+
+/** Resolve requested names to ids, sorting out the ones that do not exist. */
+function resolveSkills(names, catalogue, dropped) {
+  const ids = [];
+  for (const name of names ?? []) {
+    const id = catalogue.byName.get(name);
+    if (id) {
+      ids.push(id);
+    } else {
+      dropped.push(`skill:${name}`);
+    }
+  }
+  return ids;
+}
+
+function resolveServers(names, known, dropped) {
+  return (names ?? []).filter((name) => {
+    if (known.has(name)) {
+      return true;
+    }
+    dropped.push(`mcp_server:${name}`);
+    return false;
+  });
+}
+
+/** Provider comes from the model spec; no model means the default spec. */
+async function resolveModel(client, wanted) {
+  const specs = await modelSpecs(client);
+  const spec = wanted
+    ? specs.find((s) => s.name === wanted || s.preset?.model === wanted)
+    : specs.find((s) => s.default === true);
+  if (!spec?.preset?.model || !spec.preset.endpoint) {
+    const options = specs.map((s) => s.name).join(', ');
+    throw new ToolError(
+      'unknown_model',
+      wanted
+        ? `No model "${wanted}". Use list_models; options: ${options}.`
+        : 'No default model is configured. Pass a model; use list_models.',
+    );
+  }
+  return { model: spec.preset.model, provider: spec.preset.endpoint };
+}
+
+/** Anything asked for that the stored agent does not have was silently rejected. */
+function missing({ skillIds, tools, after, byId }) {
+  const gotTools = after.tools ?? [];
+  const gotSkills = (after.skills ?? []).map(String);
+  return [
+    ...skillIds.filter((id) => !gotSkills.includes(id)).map((id) => `skill:${byId.get(id) ?? id}`),
+    ...tools
+      .filter((t) => t.startsWith(`${MCP_ALL}${MCP_DELIMITER}`) && !gotTools.includes(t))
+      .map((t) => `mcp_server:${mcpServerOf(t)}`),
+  ];
+}
+
+async function expanded(client, id) {
+  return client.json('GET', `${agentPath(id)}/expanded`);
+}
+
+async function mongoIdOf(client, agent) {
+  return agent._id ?? (await client.json('GET', agentPath(agent.id)))._id;
+}
+
+async function shareAgent(client, ref, shared) {
+  const agent = await resolveAgent(client, ref);
+  const roles = await client.json('GET', '/api/permissions/agent/roles');
+  const list = Array.isArray(roles) ? roles : (roles?.roles ?? roles?.data ?? []);
+  const viewer = list.find((r) => String(r.accessRoleId ?? r.id ?? '').endsWith('viewer'));
+  if (!viewer) {
+    throw new ToolError('share_unavailable', 'Libre has no viewer access role for agents.');
+  }
+  const accessRoleId = viewer.accessRoleId ?? viewer.id;
+  const grant = (id) => ({ type: 'role', id, accessRoleId });
+  const body = shared
+    ? { updated: [grant(TEAM_ROLE), grant(ADMIN_ROLE)], removed: [] }
+    : { updated: [grant(ADMIN_ROLE)], removed: [{ type: 'role', id: TEAM_ROLE }] };
+  await client.json('PUT', `/api/permissions/agent/${await mongoIdOf(client, agent)}`, { body });
+  return { shared };
+}
+
+async function createAgent(client, input) {
+  if (!input?.name) {
+    throw new ToolError('invalid_input', 'An agent needs a name.');
+  }
+  const dropped = [];
+  const [catalogue, known] = await Promise.all([skillCatalogue(client), knownServers(client)]);
+
+  let base = {};
+  if (input.from_agent) {
+    const from = await expanded(client, (await resolveAgent(client, input.from_agent)).id);
+    for (const f of [
+      'instructions',
+      'provider',
+      'model',
+      'model_parameters',
+      'skills',
+      'skills_enabled',
+      'skills_scope',
+      'tools',
+      'category',
+      'conversation_starters',
+    ]) {
+      if (from[f] !== undefined && from[f] !== null) {
+        base[f] = from[f];
+      }
+    }
+  }
+
+  const payload = { ...base, name: input.name };
+  for (const f of ['description', 'instructions', 'category']) {
+    if (input[f] !== undefined) {
+      payload[f] = input[f];
+    }
+  }
+  if (input.model || !payload.model) {
+    Object.assign(payload, await resolveModel(client, input.model));
+  }
+  if (input.skills !== undefined) {
+    payload.skills = resolveSkills(input.skills, catalogue, dropped);
+  }
+  if (payload.skills?.length) {
+    payload.skills_enabled = true;
+    payload.skills_scope = 'selected';
+  }
+  if (input.mcp_servers !== undefined) {
+    const add = resolveServers(input.mcp_servers, known, dropped);
+    payload.tools = applyServers(payload.tools ?? [], add, []);
+  }
+  payload.tools = payload.tools ?? [];
+
+  const created = await client.json('POST', '/api/agents', { body: payload });
+  const after = await expanded(client, created.id);
+  dropped.push(
+    ...missing({
+      skillIds: input.skills !== undefined ? (payload.skills ?? []) : [],
+      tools: payload.tools,
+      after,
+      byId: catalogue.byId,
+    }),
+  );
+  await shareAgent(client, created.id, input.shared !== false);
+  return { agent: await getAgent(client, created.id), dropped: uniq(dropped) };
+}
+
+async function updateAgent(client, ref, input = {}) {
+  const found = await resolveAgent(client, ref);
+  const dropped = [];
+  const [cur, catalogue, known] = await Promise.all([
+    expanded(client, found.id),
+    skillCatalogue(client),
+    knownServers(client),
+  ]);
+  const before = view(cur, catalogue.byId);
+  const patch = {};
+
+  for (const f of ['name', 'description', 'instructions', 'category']) {
+    if (input[f] !== undefined) {
+      patch[f] = input[f];
+    }
+  }
+  if (input.model) {
+    Object.assign(patch, await resolveModel(client, input.model));
+  }
+
+  const touchesSkills = ['skills', 'add_skills', 'remove_skills'].some(
+    (k) => input[k] !== undefined,
+  );
+  let skillIds = [];
+  if (touchesSkills) {
+    const start = input.skills !== undefined ? [] : (cur.skills ?? []).map(String);
+    const removeIds = resolveSkills(input.remove_skills, catalogue, []);
+    skillIds = uniq([
+      ...start,
+      ...resolveSkills(input.skills, catalogue, dropped),
+      ...resolveSkills(input.add_skills, catalogue, dropped),
+    ]).filter((id) => !removeIds.includes(id));
+    patch.skills = skillIds;
+    patch.skills_enabled = skillIds.length > 0;
+    if (skillIds.length) {
+      patch.skills_scope = 'selected';
+    }
+  }
+
+  const touchesServers = ['mcp_servers', 'add_mcp_servers', 'remove_mcp_servers'].some(
+    (k) => input[k] !== undefined,
+  );
+  if (touchesServers) {
+    const current = before.mcp_servers;
+    const replaced = input.mcp_servers !== undefined;
+    const wanted = resolveServers(
+      [...(input.mcp_servers ?? []), ...(input.add_mcp_servers ?? [])],
+      known,
+      dropped,
+    );
+    const remove = [
+      ...(replaced ? current.filter((s) => !wanted.includes(s)) : []),
+      ...(input.remove_mcp_servers ?? []),
+    ];
+    patch.tools = applyServers(
+      cur.tools ?? [],
+      wanted.filter((s) => !current.includes(s)),
+      remove,
+    );
+  }
+
+  // Send only what would change, so a no-op never touches the agent.
+  for (const k of Object.keys(patch)) {
+    if (same(patch[k], cur[k] ?? (Array.isArray(patch[k]) ? [] : undefined))) {
+      delete patch[k];
+    }
+  }
+
+  let after = cur;
+  if (Object.keys(patch).length > 0) {
+    await client.json('PATCH', agentPath(found.id), { body: patch });
+    after = await expanded(client, found.id);
+    dropped.push(
+      ...missing({
+        skillIds: patch.skills ?? [],
+        tools: patch.tools ?? [],
+        after,
+        byId: catalogue.byId,
+      }),
+    );
+  }
+
+  const now = view(after, catalogue.byId);
+  const changes = {};
+  for (const f of Object.keys(now)) {
+    if (!same(before[f], now[f])) {
+      changes[f] = { before: before[f], after: now[f] };
+    }
+  }
+  if (input.shared !== undefined) {
+    const was = await isShared(client, await mongoIdOf(client, cur));
+    if (was !== input.shared) {
+      await shareAgent(client, found.id, input.shared);
+      changes.shared = { before: was, after: input.shared };
+    }
+  }
+  return { changes, dropped: uniq(dropped) };
+}
+
+async function deleteAgent(client, ref, confirmName) {
+  const agent = await resolveAgent(client, ref);
+  if (confirmName !== agent.name) {
+    throw new ToolError(
+      'confirm_mismatch',
+      `confirm_name must equal the agent's exact name, "${agent.name}". Nothing was deleted.`,
+    );
+  }
+  await client.json('DELETE', agentPath(agent.id));
+  return { deleted: { id: agent.id, name: agent.name } };
+}
+
 module.exports = {
   ToolError,
   resolveAgent,
@@ -175,4 +477,8 @@ module.exports = {
   listSkills,
   listModels,
   listMcpServers,
+  createAgent,
+  updateAgent,
+  shareAgent,
+  deleteAgent,
 };

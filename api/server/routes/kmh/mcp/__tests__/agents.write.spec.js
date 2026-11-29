@@ -1,0 +1,317 @@
+const { LibreError } = require('../libre');
+const { createAgent, updateAgent, shareAgent, deleteAgent } = require('../agents');
+
+/** Hand-written fake: routes maps "METHOD path" to a value or a function. */
+function fakeClient(routes, lists = {}) {
+  const calls = [];
+  const sent = {};
+  return {
+    calls,
+    sent,
+    json: jest.fn(async (method, path, opts) => {
+      const key = `${method} ${path}`;
+      calls.push(key);
+      if (opts?.body !== undefined) {
+        sent[key] = opts.body;
+      }
+      const hit = routes[key];
+      if (hit === undefined) {
+        throw new LibreError(`no route ${key}`, { status: 404 });
+      }
+      return typeof hit === 'function' ? hit(opts) : hit;
+    }),
+    listAll: jest.fn(async (path) => {
+      calls.push(`LIST ${path}`);
+      return lists[path] ?? [];
+    }),
+  };
+}
+
+const SPECS = [
+  { name: 'fast', preset: { model: 'claude-haiku', endpoint: 'anthropic' } },
+  { name: 'smart', default: true, preset: { model: 'claude-opus', endpoint: 'anthropic' } },
+];
+const shareRoutes = {
+  'GET /api/permissions/agent/roles': [
+    { accessRoleId: 'agent_owner' },
+    { accessRoleId: 'agent_viewer' },
+  ],
+  'PUT /api/permissions/agent/mongoNew': {},
+  'GET /api/permissions/agent/mongoNew': { principals: [{ type: 'role', id: 'USER' }] },
+};
+const baseRoutes = {
+  'GET /api/config': { modelSpecs: { list: SPECS } },
+  'GET /api/mcp/tools': { servers: { 'klaviyo-arrowhead': {}, 'klaviyo-x': {} } },
+};
+const skills = [
+  { _id: 'sk1', name: 'kmh-brand-voice' },
+  { _id: 'sk2', name: 'other' },
+];
+
+describe('createAgent', () => {
+  const newAgent = (over = {}) => ({
+    id: 'agent_new',
+    _id: 'mongoNew',
+    name: 'Arrowhead',
+    tools: ['sys__all__sys_mcp_klaviyo-arrowhead'],
+    skills: ['sk1'],
+    ...over,
+  });
+  const routes = (over = {}) => ({
+    ...baseRoutes,
+    ...shareRoutes,
+    'POST /api/agents': { id: 'agent_new', _id: 'mongoNew' },
+    'GET /api/agents/agent_new': newAgent(),
+    'GET /api/agents/agent_new/expanded': newAgent(),
+    ...over,
+  });
+
+  it('posts skills and servers, applies the default model and shares with the team', async () => {
+    const c = fakeClient(routes(), { '/api/skills': skills });
+    const res = await createAgent(c, {
+      name: 'Arrowhead',
+      skills: ['kmh-brand-voice'],
+      mcp_servers: ['klaviyo-arrowhead'],
+    });
+    expect(c.sent['POST /api/agents']).toMatchObject({
+      name: 'Arrowhead',
+      model: 'claude-opus',
+      provider: 'anthropic',
+      skills: ['sk1'],
+      skills_enabled: true,
+      skills_scope: 'selected',
+      tools: ['sys__all__sys_mcp_klaviyo-arrowhead'],
+    });
+    expect(c.sent['PUT /api/permissions/agent/mongoNew'].updated.map((p) => p.id)).toEqual([
+      'USER',
+      'ADMIN',
+    ]);
+    expect(res.dropped).toEqual([]);
+    expect(res.agent).toMatchObject({ id: 'agent_new', shared: true });
+  });
+
+  it('copies a template and lets the given fields win', async () => {
+    const template = {
+      id: 'agent_t',
+      _id: 'mongoT',
+      name: 'KMH Template',
+      instructions: 'be brief',
+      provider: 'openAI',
+      model: 'gpt-x',
+      model_parameters: { temperature: 0.2 },
+      skills: ['sk2'],
+      skills_enabled: true,
+      skills_scope: 'selected',
+      tools: ['file_search'],
+      category: 'tpl',
+      conversation_starters: ['hi'],
+      tool_resources: { file_search: { file_ids: ['f1'] } },
+    };
+    const c = fakeClient(
+      routes({
+        'GET /api/agents/agent_t': template,
+        'GET /api/agents/agent_t/expanded': template,
+      }),
+      { '/api/agents': [{ id: 'agent_t', name: 'KMH Template' }], '/api/skills': skills },
+    );
+    await createAgent(c, { name: 'Arrowhead', from_agent: 'KMH Template' });
+    const body = c.sent['POST /api/agents'];
+    expect(body).toMatchObject({
+      name: 'Arrowhead',
+      instructions: 'be brief',
+      provider: 'openAI',
+      model: 'gpt-x',
+      model_parameters: { temperature: 0.2 },
+      skills: ['sk2'],
+      tools: ['file_search'],
+      category: 'tpl',
+      conversation_starters: ['hi'],
+    });
+    expect(body.tool_resources).toBeUndefined();
+  });
+
+  it('reports unknown skills and servers as dropped and keeps them out of the payload', async () => {
+    const c = fakeClient(routes(), { '/api/skills': skills });
+    const res = await createAgent(c, {
+      name: 'Arrowhead',
+      skills: ['kmh-brand-voice', 'nope'],
+      mcp_servers: ['ghost'],
+    });
+    const body = c.sent['POST /api/agents'];
+    expect(body.skills).toEqual(['sk1']);
+    expect(body.tools).toEqual([]);
+    expect(res.dropped).toEqual(['skill:nope', 'mcp_server:ghost']);
+  });
+
+  it('reports what the read-back is missing', async () => {
+    const c = fakeClient(
+      routes({ 'GET /api/agents/agent_new/expanded': newAgent({ tools: [], skills: [] }) }),
+      { '/api/skills': skills },
+    );
+    const res = await createAgent(c, {
+      name: 'Arrowhead',
+      skills: ['kmh-brand-voice'],
+      mcp_servers: ['klaviyo-arrowhead'],
+    });
+    expect(res.dropped).toEqual(['skill:kmh-brand-voice', 'mcp_server:klaviyo-arrowhead']);
+  });
+
+  it('honours shared:false', async () => {
+    const c = fakeClient(routes(), { '/api/skills': skills });
+    await createAgent(c, { name: 'Arrowhead', shared: false });
+    expect(c.sent['PUT /api/permissions/agent/mongoNew'].removed).toEqual([
+      { type: 'role', id: 'USER' },
+    ]);
+  });
+});
+
+describe('updateAgent', () => {
+  const current = (over = {}) => ({
+    id: 'agent_1',
+    _id: 'mongo1',
+    name: 'Arrowhead',
+    instructions: 'x',
+    tools: ['file_search', 'sys__all__sys_mcp_klaviyo-arrowhead'],
+    skills: ['sk1'],
+    ...over,
+  });
+  const setup = (afterOver) => {
+    let patched = false;
+    return fakeClient(
+      {
+        ...baseRoutes,
+        ...shareRoutes,
+        'GET /api/permissions/agent/mongo1': { principals: [{ type: 'role', id: 'USER' }] },
+        'PUT /api/permissions/agent/mongo1': {},
+        'GET /api/agents/agent_1': current(),
+        'PATCH /api/agents/agent_1': () => {
+          patched = true;
+          return {};
+        },
+        'GET /api/agents/agent_1/expanded': () =>
+          patched && afterOver ? current(afterOver()) : current(),
+      },
+      { '/api/skills': skills },
+    );
+  };
+
+  it('appends a server to the existing tools', async () => {
+    const c = setup(() => ({
+      tools: ['file_search', 'sys__all__sys_mcp_klaviyo-arrowhead', 'sys__all__sys_mcp_klaviyo-x'],
+    }));
+    const res = await updateAgent(c, 'agent_1', { add_mcp_servers: ['klaviyo-x'] });
+    expect(c.sent['PATCH /api/agents/agent_1']).toEqual({
+      tools: ['file_search', 'sys__all__sys_mcp_klaviyo-arrowhead', 'sys__all__sys_mcp_klaviyo-x'],
+    });
+    expect(res.changes.mcp_servers).toEqual({
+      before: ['klaviyo-arrowhead'],
+      after: ['klaviyo-arrowhead', 'klaviyo-x'],
+    });
+    expect(res.dropped).toEqual([]);
+  });
+
+  it('removes a server and its hand-picked tools', async () => {
+    const c = setup(() => ({ tools: ['file_search'] }));
+    await updateAgent(c, 'agent_1', { remove_mcp_servers: ['klaviyo-arrowhead'] });
+    expect(c.sent['PATCH /api/agents/agent_1']).toEqual({ tools: ['file_search'] });
+  });
+
+  it('adds and removes skills by name and sets the scope', async () => {
+    const c = setup(() => ({ skills: ['sk2'] }));
+    const res = await updateAgent(c, 'agent_1', {
+      add_skills: ['other'],
+      remove_skills: ['kmh-brand-voice'],
+    });
+    expect(c.sent['PATCH /api/agents/agent_1']).toEqual({
+      skills: ['sk2'],
+      skills_enabled: true,
+      skills_scope: 'selected',
+    });
+    expect(res.changes.skills).toEqual({ before: ['kmh-brand-voice'], after: ['other'] });
+  });
+
+  it('sends no PATCH when nothing changes', async () => {
+    const c = setup();
+    const res = await updateAgent(c, 'agent_1', {
+      name: 'Arrowhead',
+      add_mcp_servers: ['klaviyo-arrowhead'],
+    });
+    expect(c.calls.some((k) => k.startsWith('PATCH'))).toBe(false);
+    expect(res).toEqual({ changes: {}, dropped: [] });
+  });
+
+  it('reports an unknown server as dropped and a rejected one from the read-back', async () => {
+    const c = setup(() => ({}));
+    const res = await updateAgent(c, 'agent_1', { add_mcp_servers: ['ghost', 'klaviyo-x'] });
+    expect(res.dropped).toEqual(['mcp_server:ghost', 'mcp_server:klaviyo-x']);
+  });
+
+  it('changes sharing only when it differs', async () => {
+    const c = setup();
+    const res = await updateAgent(c, 'agent_1', { shared: false });
+    expect(res.changes.shared).toEqual({ before: true, after: false });
+    expect(c.sent['PUT /api/permissions/agent/mongo1'].removed).toEqual([
+      { type: 'role', id: 'USER' },
+    ]);
+  });
+
+  it('leaves sharing alone when it already matches', async () => {
+    const c = setup();
+    const res = await updateAgent(c, 'agent_1', { shared: true });
+    expect(res.changes).toEqual({});
+    expect(c.sent['PUT /api/permissions/agent/mongo1']).toBeUndefined();
+  });
+});
+
+describe('shareAgent', () => {
+  const c = () =>
+    fakeClient({
+      ...shareRoutes,
+      'GET /api/agents/agent_1': { id: 'agent_1', _id: 'mongo1' },
+      'PUT /api/permissions/agent/mongo1': {},
+    });
+
+  it('un-sharing removes USER and keeps ADMIN', async () => {
+    const client = c();
+    expect(await shareAgent(client, 'agent_1', false)).toEqual({ shared: false });
+    expect(client.sent['PUT /api/permissions/agent/mongo1']).toEqual({
+      updated: [{ type: 'role', id: 'ADMIN', accessRoleId: 'agent_viewer' }],
+      removed: [{ type: 'role', id: 'USER' }],
+    });
+  });
+
+  it('sharing grants USER and ADMIN the viewer role', async () => {
+    const client = c();
+    await shareAgent(client, 'agent_1', true);
+    expect(client.sent['PUT /api/permissions/agent/mongo1']).toEqual({
+      updated: [
+        { type: 'role', id: 'USER', accessRoleId: 'agent_viewer' },
+        { type: 'role', id: 'ADMIN', accessRoleId: 'agent_viewer' },
+      ],
+      removed: [],
+    });
+  });
+});
+
+describe('deleteAgent', () => {
+  const c = () =>
+    fakeClient(
+      { 'DELETE /api/agents/agent_1': {} },
+      { '/api/agents': [{ id: 'agent_1', _id: 'mongo1', name: 'Arrowhead' }] },
+    );
+
+  it('refuses a name that is not exact', async () => {
+    const client = c();
+    await expect(deleteAgent(client, 'Arrowhead', 'arrowhead')).rejects.toMatchObject({
+      code: 'confirm_mismatch',
+    });
+    expect(client.calls.some((k) => k.startsWith('DELETE'))).toBe(false);
+  });
+
+  it('deletes on the exact name', async () => {
+    const client = c();
+    const res = await deleteAgent(client, 'Arrowhead', 'Arrowhead');
+    expect(client.calls).toContain('DELETE /api/agents/agent_1');
+    expect(res).toEqual({ deleted: { id: 'agent_1', name: 'Arrowhead' } });
+  });
+});
