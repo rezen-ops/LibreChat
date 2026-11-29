@@ -45,6 +45,55 @@ describe('libre loopback client', () => {
     }
   });
 
+  describe('timeouts', () => {
+    /** A fetch that never answers, rejecting only when its signal aborts. */
+    const hang = (url, init) =>
+      new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(init.signal.reason));
+      });
+
+    it.each([
+      ['json', (c) => c.json('GET', '/api/agents')],
+      ['form', (c) => c.form('/api/files', new FormData())],
+    ])('%s gives up after timeoutMs with libre_timeout', async (_name, call) => {
+      const { client } = make(hang, { timeoutMs: 20 });
+      const err = await call(client).catch((e) => e);
+      expect(err).toBeInstanceOf(LibreError);
+      expect(err.code).toBe('libre_timeout');
+      expect(err.message).toMatch(/did not answer within 20 ms/);
+    });
+
+    it('a timed-out upload says to check before retrying', async () => {
+      const { client } = make(hang, { timeoutMs: 20 });
+      const err = await client.form('/api/files', new FormData()).catch((e) => e);
+      expect(err.message).toMatch(/check list_agent_files before retrying/);
+    });
+
+    it('defaults to 30 seconds', async () => {
+      const { client, fetch } = make(async () => jsonRes({}));
+      const spy = jest.spyOn(AbortSignal, 'timeout');
+      await client.json('GET', '/api/agents');
+      expect(spy).toHaveBeenCalledWith(30000);
+      expect(fetch.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
+      spy.mockRestore();
+    });
+
+    it('a slow body read is a timeout too', async () => {
+      const slowBody = (url, init) =>
+        Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'application/json' }),
+          text: () =>
+            new Promise((_r, reject) =>
+              init.signal.addEventListener('abort', () => reject(init.signal.reason)),
+            ),
+        });
+      const { client } = make(slowBody, { timeoutMs: 20 });
+      await expect(client.json('GET', '/a')).rejects.toMatchObject({ code: 'libre_timeout' });
+    });
+  });
+
   it('sets Content-Type only for json bodies, never for form', async () => {
     const { client, fetch } = make(async () => jsonRes({}));
     await client.json('GET', '/a');

@@ -9,6 +9,7 @@ const { generateShortLivedToken } = require('@librechat/api');
 const USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 KMH-MCP/1';
 const PAGE_LIMIT = 100;
+const DEFAULT_TIMEOUT_MS = 30000;
 const MAX_PAGES = 1000;
 
 class LibreError extends Error {
@@ -91,6 +92,7 @@ function rejectionFromSse(text) {
  *   baseUrl?: string,
  *   fetch?: typeof fetch,
  *   mintToken?: (userId: string) => string,
+ *   timeoutMs?: number,
  * }} opts
  */
 function createLibreClient({
@@ -99,6 +101,7 @@ function createLibreClient({
   baseUrl = `http://127.0.0.1:${process.env.PORT || 3080}`,
   fetch: fetchImpl = globalThis.fetch,
   mintToken = (id) => generateShortLivedToken(id, '5m'),
+  timeoutMs = DEFAULT_TIMEOUT_MS,
 }) {
   let token;
 
@@ -130,7 +133,20 @@ function createLibreClient({
     return new LibreError(message, { status: res.status });
   }
 
-  async function send(path, init, query) {
+  /** json and form calls get a deadline; streams keep their own signal. */
+  async function send(path, init, query, timeoutHint = '') {
+    try {
+      return await sendOnce(path, { ...init, signal: AbortSignal.timeout(timeoutMs) }, query);
+    } catch (err) {
+      if (err?.name === 'TimeoutError') {
+        const message = `Libre did not answer within ${timeoutMs} ms (${path}).${timeoutHint}`;
+        throw new LibreError(message, { status: 504, code: 'libre_timeout' });
+      }
+      throw err;
+    }
+  }
+
+  async function sendOnce(path, init, query) {
     const res = await fetchImpl(url(path, query), init);
     if (!res.ok) {
       throw await failFromResponse(res);
@@ -168,11 +184,12 @@ function createLibreClient({
 
   /** Multipart upload; fetch sets the Content-Type boundary itself. */
   async function form(path, formData) {
-    return send(path, {
-      method: 'POST',
-      headers: headers({ Accept: 'application/json' }),
-      body: formData,
-    });
+    return send(
+      path,
+      { method: 'POST', headers: headers({ Accept: 'application/json' }), body: formData },
+      undefined,
+      ' Libre may still finish the upload: check list_agent_files before retrying.',
+    );
   }
 
   async function listAll(path, itemsKey) {
