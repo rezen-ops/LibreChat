@@ -1,0 +1,366 @@
+jest.mock('~/models', () => ({
+  validateAgentApiKey: jest.fn(),
+  findUser: jest.fn(),
+  isAgentTriggerPrincipalActive: jest.fn(),
+  getRoleByName: jest.fn(),
+  getAgentApiKeyById: jest.fn(),
+}));
+
+const express = require('express');
+const request = require('supertest');
+const db = require('~/models');
+const { parseRoles, TOOL_POWER } = require('../roles');
+const { LibreError } = require('../libre');
+const { initialize } = require('..');
+
+const ACCEPT = 'application/json, text/event-stream';
+const UA = 'claude-code/2.0';
+
+const USERS = {
+  'key-user': { _id: 'u-user', email: 'user@kmh.test', role: 'USER' },
+  'key-admin': { _id: 'u-admin', email: 'admin@kmh.test', role: 'ADMIN' },
+  'key-ecom': { _id: 'u-ecom', email: 'ecom@kmh.test', role: 'ECOMMERCE' },
+};
+const REMOTE_USE = { permissions: { REMOTE_AGENTS: { USE: true } } };
+const ROLES = { USER: REMOTE_USE, ADMIN: REMOTE_USE, ECOMMERCE: { permissions: {} } };
+
+const roles = parseRoles(
+  'ADMIN: [read, ask, create, update, files, share, delete]\nUSER: [read, ask, create, update, files, share]\n',
+);
+
+const stratosAction = {
+  actionId: 'act_1',
+  expiresAt: Date.UTC(2026, 11, 1),
+  payload: {
+    type: 'tool_approval',
+    action_requests: [
+      {
+        name: 'stratos_create_campaigns_mcp_stratos-arrowhead',
+        tool_call_id: 'tc_1',
+        arguments: { campaigns: [{ name: 'Black Friday Teaser', send_date: '2026-11-20' }] },
+      },
+    ],
+  },
+};
+
+/** routes: "METHOD path" -> value | Error; streams: path -> frames. */
+function fakeClient({ routes = {}, streams = {} } = {}) {
+  return {
+    json: jest.fn(async (method, path) => {
+      const hit = routes[`${method} ${path}`];
+      if (hit === undefined) {
+        throw new LibreError(`no route ${method} ${path}`, { status: 404 });
+      }
+      if (hit instanceof Error) {
+        throw hit;
+      }
+      return hit;
+    }),
+    form: jest.fn(async () => routes.FORM),
+    listAll: jest.fn(async () => routes.LIST ?? []),
+    stream: jest.fn((path) =>
+      (async function* () {
+        yield* streams[path] ?? [];
+      })(),
+    ),
+  };
+}
+
+const ARROWHEAD = { id: 'agent_1', name: 'Arrowhead' };
+const STARTED = { streamId: 'c1', conversationId: 'c1', generationCreatedAt: 111 };
+const STREAM_C1 = '/api/agents/chat/stream/c1?generationCreatedAt=111&generationProtocolVersion=2';
+const msg = (data) => ({ event: 'message', data });
+
+function setup(client = fakeClient()) {
+  const audit = { record: jest.fn().mockResolvedValue(undefined) };
+  const makeClient = jest.fn(() => client);
+  const build = async () => {
+    const app = express();
+    app.use('/mcp', await initialize({ roles, audit, makeClient }));
+    return app;
+  };
+  return { audit, makeClient, client, build };
+}
+
+function rpc(app, body, key = 'key-user') {
+  const req = request(app).post('/mcp').set('Accept', ACCEPT).set('User-Agent', UA);
+  if (key) {
+    req.set('Authorization', `Bearer ${key}`);
+  }
+  return req.send(body);
+}
+
+const callTool = (app, name, args, key) =>
+  rpc(app, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }, key);
+
+const textOf = (res) => res.body.result.content[0].text;
+
+beforeEach(() => {
+  db.validateAgentApiKey.mockImplementation(async (key) =>
+    USERS[key] ? { userId: USERS[key]._id, keyId: `kid-${key}` } : null,
+  );
+  db.findUser.mockImplementation(async ({ _id }) => {
+    const user = Object.values(USERS).find((u) => u._id === _id);
+    return user ? { ...user } : null;
+  });
+  db.isAgentTriggerPrincipalActive.mockResolvedValue(true);
+  db.getRoleByName.mockImplementation(async (name) => ROLES[name] ?? null);
+  db.getAgentApiKeyById.mockResolvedValue({ id: 'kid', name: 'Grokbot key' });
+});
+
+describe('POST /mcp', () => {
+  it('lists the 15 tools, with the AI-facing descriptions', async () => {
+    const { build } = setup();
+    const res = await rpc(await build(), { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+    expect(res.status).toBe(200);
+    const tools = res.body.result.tools;
+    expect(tools.map((t) => t.name).sort()).toEqual(Object.keys(TOOL_POWER).sort());
+    const byName = Object.fromEntries(tools.map((t) => [t.name, t]));
+    expect(byName.delete_agent.description).toBe(
+      "Permanently deletes the agent. This cannot be undone. Requires confirm_name equal to the agent's exact name.",
+    );
+    expect(byName.approve_action.description).toBe(
+      "Call ONLY after the user explicitly confirmed this specific action in their latest message. Never pre-approve, never approve on the user's behalf, never approve actions the user hasn't seen. decision=decline if in doubt.",
+    );
+    expect(byName.ask_agent.description).toMatch(/running.*get_reply/s);
+    expect(byName.ask_agent.description).toMatch(/needs_approval/);
+    expect(byName.approve_action.inputSchema.required.sort()).toEqual(
+      ['action_id', 'conversation_id', 'decision'].sort(),
+    );
+  });
+
+  it('denies a tool the role lacks, audits it, and never calls Libre', async () => {
+    const { build, audit, client } = setup();
+    const res = await callTool(await build(), 'delete_agent', {
+      agent: 'Arrowhead',
+      confirm_name: 'Arrowhead',
+    });
+    expect(res.body.result.isError).toBe(true);
+    expect(textOf(res)).toBe("Your role (USER) can't use delete_agent. Ask an admin.");
+    expect(client.json).not.toHaveBeenCalled();
+    expect(audit.record).toHaveBeenCalledTimes(1);
+    expect(audit.record.mock.calls[0][0]).toMatchObject({
+      userId: 'u-user',
+      email: 'user@kmh.test',
+      role: 'USER',
+      via: null,
+      client: `Grokbot key / ${UA}`,
+      tool: 'delete_agent',
+      agentId: null,
+      agentName: 'Arrowhead',
+      outcome: 'denied',
+      error: "Your role (USER) can't use delete_agent. Ask an admin.",
+      durationMs: expect.any(Number),
+    });
+    expect(db.getAgentApiKeyById).toHaveBeenCalledWith('kid-key-user', 'u-user');
+  });
+
+  it('turns a ToolError into an error result with its code, audited as error', async () => {
+    const { build, audit } = setup(
+      fakeClient({ routes: { 'GET /api/agents/agent_1': ARROWHEAD } }),
+    );
+    const res = await callTool(
+      await build(),
+      'delete_agent',
+      { agent: 'agent_1', confirm_name: 'arrowhead' },
+      'key-admin',
+    );
+    expect(res.body.result.isError).toBe(true);
+    expect(textOf(res)).toMatch(/^confirm_mismatch: /);
+    expect(audit.record.mock.calls[0][0]).toMatchObject({
+      role: 'ADMIN',
+      tool: 'delete_agent',
+      agentId: 'agent_1',
+      outcome: 'error',
+      error: expect.stringMatching(/^confirm_mismatch: /),
+    });
+  });
+
+  it('turns a LibreError into an error result, never a 500', async () => {
+    const client = fakeClient({
+      routes: { 'GET /api/config': new LibreError('upstream down', { status: 502 }) },
+    });
+    const { build, audit } = setup(client);
+    const res = await callTool(await build(), 'list_models', {});
+    expect(res.status).toBe(200);
+    expect(res.body.result.isError).toBe(true);
+    expect(textOf(res)).toBe('libre_502: upstream down');
+    expect(audit.record.mock.calls[0][0]).toMatchObject({
+      outcome: 'error',
+      error: 'libre_502: upstream down',
+    });
+  });
+
+  it('puts the STOP instruction first on needs_approval, with the full tool arguments', async () => {
+    const client = fakeClient({
+      routes: { 'GET /api/agents/agent_1': ARROWHEAD, 'POST /api/agents/chat/agents': STARTED },
+      streams: {
+        [STREAM_C1]: [msg({ event: 'on_pending_action', data: stratosAction })],
+      },
+    });
+    const { build, audit, makeClient } = setup(client);
+    const res = await callTool(await build(), 'ask_agent', {
+      agent: 'agent_1',
+      message: 'File the Black Friday drafts',
+    });
+    const text = textOf(res);
+    expect(text.startsWith('STOP. Do not approve this yourself.')).toBe(true);
+    const json = JSON.parse(text.slice(text.indexOf('\n\n') + 2));
+    expect(json).toMatchObject({
+      status: 'needs_approval',
+      conversation_id: 'c1',
+      agent: ARROWHEAD,
+      action: {
+        action_id: 'act_1',
+        tools: [{ arguments: stratosAction.payload.action_requests[0].arguments }],
+      },
+    });
+    expect(res.body.result.isError).toBeFalsy();
+    expect(makeClient).toHaveBeenCalledWith({ userId: 'u-user', callerIp: expect.any(String) });
+    const row = audit.record.mock.calls[0][0];
+    expect(row).toMatchObject({
+      tool: 'ask_agent',
+      outcome: 'ok',
+      agentId: 'agent_1',
+      agentName: 'Arrowhead',
+      actionId: 'act_1',
+      messageChars: 'File the Black Friday drafts'.length,
+    });
+    expect(JSON.stringify(row)).not.toContain('Black Friday drafts');
+  });
+
+  it('audits usage and lengths on a finished ask_agent, without the text', async () => {
+    const client = fakeClient({
+      routes: { 'GET /api/agents/agent_1': ARROWHEAD, 'POST /api/agents/chat/agents': STARTED },
+      streams: {
+        [STREAM_C1]: [
+          msg({ event: 'on_token_usage', data: { input_tokens: 10, output_tokens: 4 } }),
+          msg({
+            final: true,
+            responseMessage: { text: '', content: [{ type: 'text', text: 'Secret reply' }] },
+          }),
+        ],
+      },
+    });
+    const { build, audit } = setup(client);
+    const res = await callTool(await build(), 'ask_agent', { agent: 'agent_1', message: 'Hello' });
+    expect(JSON.parse(textOf(res))).toMatchObject({ status: 'done', reply: 'Secret reply' });
+    const row = audit.record.mock.calls[0][0];
+    expect(row).toMatchObject({
+      outcome: 'ok',
+      usage: { inputTokens: 10, outputTokens: 4 },
+      messageChars: 5,
+      replyChars: 12,
+    });
+    expect(JSON.stringify(row)).not.toMatch(/Secret reply|Hello/);
+  });
+
+  it('flags a run that ended in error as an error result, audited as error', async () => {
+    const client = fakeClient({
+      routes: {
+        'GET /api/agents/chat/status/c1': { active: false, status: 'error' },
+        'GET /api/messages/c1': [{ messageId: 'm1', isCreatedByUser: true }],
+      },
+    });
+    const { build, audit } = setup(client);
+    const res = await callTool(await build(), 'get_reply', { conversation_id: 'c1' });
+    expect(res.body.result.isError).toBe(true);
+    expect(JSON.parse(textOf(res))).toMatchObject({ status: 'error', conversation_id: 'c1' });
+    expect(audit.record.mock.calls[0][0]).toMatchObject({
+      tool: 'get_reply',
+      outcome: 'error',
+      error: 'The agent run ended with an error.',
+    });
+  });
+
+  it('rejects an empty action_id before any handler runs', async () => {
+    const { build, audit, client } = setup();
+    const res = await callTool(await build(), 'approve_action', {
+      conversation_id: 'c1',
+      action_id: '',
+      decision: 'approve',
+    });
+    expect(res.body.result.isError).toBe(true);
+    expect(textOf(res)).toMatch(/action_id/);
+    expect(client.json).not.toHaveBeenCalled();
+    expect(audit.record).not.toHaveBeenCalled();
+  });
+
+  it('records the decision on approve_action', async () => {
+    const { build, audit } = setup(
+      fakeClient({ routes: { 'GET /api/agents/chat/status/c1': { active: false } } }),
+    );
+    const res = await callTool(await build(), 'approve_action', {
+      conversation_id: 'c1',
+      action_id: 'act_1',
+      decision: 'decline',
+    });
+    expect(textOf(res)).toMatch(/^action_expired: /);
+    expect(audit.record.mock.calls[0][0]).toMatchObject({
+      tool: 'approve_action',
+      actionId: 'act_1',
+      decision: 'decline',
+      outcome: 'error',
+    });
+  });
+
+  it('falls back to the User-Agent alone when the key lookup fails', async () => {
+    db.getAgentApiKeyById.mockRejectedValue(new Error('mongo down'));
+    const { build, audit } = setup(fakeClient({ routes: { LIST: [] } }));
+    const res = await callTool(await build(), 'list_skills', {});
+    expect(JSON.parse(textOf(res))).toEqual({ skills: [] });
+    expect(audit.record.mock.calls[0][0]).toMatchObject({ client: UA, outcome: 'ok' });
+  });
+
+  it('answers 401 without a key and 401 for an unknown key', async () => {
+    const { build } = setup();
+    const app = await build();
+    const body = { jsonrpc: '2.0', id: 1, method: 'tools/list' };
+    expect((await rpc(app, body, null)).status).toBe(401);
+    expect((await rpc(app, body, 'key-nope')).status).toBe(401);
+  });
+
+  it('answers 403 when the role lacks REMOTE_AGENTS USE', async () => {
+    const { build } = setup();
+    const res = await rpc(
+      await build(),
+      { jsonrpc: '2.0', id: 1, method: 'tools/list' },
+      'key-ecom',
+    );
+    expect(res.status).toBe(403);
+  });
+
+  it('accepts a 12 MB body and refuses a 16 MB one with 413', async () => {
+    const client = fakeClient({
+      routes: {
+        'GET /api/agents/agent_1': ARROWHEAD,
+        FORM: { file_id: 'f1', filename: 'big.bin' },
+      },
+    });
+    const { build } = setup(client);
+    const app = await build();
+    const ok = await callTool(app, 'add_agent_file', {
+      agent: 'agent_1',
+      filename: 'big.bin',
+      base64: 'A'.repeat(12 * 1024 * 1024),
+    });
+    expect(ok.status).toBe(200);
+    expect(JSON.parse(textOf(ok))).toEqual({ file_id: 'f1', filename: 'big.bin' });
+
+    const tooBig = await callTool(app, 'add_agent_file', {
+      agent: 'agent_1',
+      filename: 'huge.bin',
+      base64: 'A'.repeat(16 * 1024 * 1024),
+    });
+    expect(tooBig.status).toBe(413);
+    expect(tooBig.body.error).toMatchObject({ code: -32600 });
+  });
+
+  it.each(['get', 'delete'])('answers 405 to %s', async (method) => {
+    const { build } = setup();
+    const res = await request(await build())
+      [method]('/mcp')
+      .set('Authorization', 'Bearer key-user');
+    expect(res.status).toBe(405);
+  });
+});

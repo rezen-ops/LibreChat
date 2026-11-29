@@ -271,13 +271,29 @@ function busyError(conversationId, status) {
   if (status.status === 'requires_action') {
     return new ToolError(
       'conversation_busy',
-      `Conversation ${conversationId} is waiting for an approval. Use get_reply to see it, and approve_action only once the user has explicitly answered it.`,
+      `Conversation ${conversationId}: this conversation is still running; use get_reply to see the approval it is waiting for, and approve_action only once the user has explicitly answered it.`,
     );
   }
   return new ToolError(
     'conversation_busy',
-    `Conversation ${conversationId} is still working on its last message. Use get_reply to read the reply when it is done.`,
+    `Conversation ${conversationId}: this conversation is still running; use get_reply to read the reply when it is done.`,
   );
+}
+
+/** The agent that answers: on a continued conversation it is the conversation's own. */
+async function answeringAgent(client, agentId, resolved) {
+  if (!agentId || agentId === resolved.id) {
+    return { id: resolved.id, name: resolved.name ?? null };
+  }
+  try {
+    const agent = await resolveAgent(client, agentId);
+    return { id: agent.id, name: agent.name ?? null };
+  } catch (err) {
+    if (err instanceof ToolError) {
+      return { id: agentId, name: null };
+    }
+    throw err;
+  }
 }
 
 /**
@@ -299,6 +315,7 @@ async function askAgent(client, { agent, message, conversation_id } = {}, opts =
     agentId = await conversationAgentId(client, conversation_id);
   }
   const resolved = await resolveAgent(client, agent);
+  const answering = await answeringAgent(client, agentId, resolved);
   const started = await client.json('POST', '/api/agents/chat/agents', {
     body: {
       text: message,
@@ -318,12 +335,13 @@ async function askAgent(client, { agent, message, conversation_id } = {}, opts =
     started?.generationCreatedAt != null
       ? `generationCreatedAt=${started.generationCreatedAt}&`
       : '';
-  return followStream(
+  const result = await followStream(
     client,
     `/api/agents/chat/stream/${enc(streamId)}?${createdAt}generationProtocolVersion=2`,
     conversationId,
     { waitMs },
   );
+  return { ...result, agent: answering };
 }
 
 /** A snapshot of where a conversation's latest run stands. */

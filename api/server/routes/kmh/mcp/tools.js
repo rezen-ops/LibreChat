@@ -1,0 +1,202 @@
+const { z } = require('zod');
+const {
+  listAgents,
+  getAgent,
+  listSkills,
+  listModels,
+  listMcpServers,
+  createAgent,
+  updateAgent,
+  shareAgent,
+  deleteAgent,
+} = require('./agents');
+const { listAgentFiles, addAgentFile, removeAgentFile } = require('./files');
+const { askAgent, getReply, approveAction } = require('./chat');
+
+/**
+ * KMH: the team MCP's tools. Each one is a thin call into the modules above;
+ * index.js adds the role check, the audit row and the MCP result shape.
+ * Descriptions are written for the AI that calls them.
+ */
+
+const agent = z
+  .string()
+  .min(1)
+  .describe(
+    'The agent: its id (agent_...) or its exact name. A name shared by several agents is refused with the candidates listed.',
+  );
+const conversationId = z.string().min(1).describe('The conversation_id from an earlier result.');
+const names = (what) => z.array(z.string()).optional().describe(what);
+const byAgent = (args) => args.agent;
+
+const editable = {
+  description: z.string().optional().describe('Short description shown in the agent catalogue.'),
+  instructions: z.string().optional().describe("The agent's system instructions."),
+  category: z.string().optional(),
+  model: z.string().optional().describe('A model spec name from list_models.'),
+};
+
+const TOOLS = [
+  {
+    name: 'list_agents',
+    description:
+      'Lists the agents you can see: id, name, description, category and whether you can edit each. Changes nothing.',
+    inputSchema: {
+      search: z
+        .string()
+        .optional()
+        .describe('Only agents whose name or description contains this.'),
+      category: z.string().optional(),
+    },
+    handler: async (args, { client }) => ({ agents: await listAgents(client, args) }),
+  },
+  {
+    name: 'get_agent',
+    description:
+      'Shows one agent: instructions, model, parameters, skills, MCP servers, knowledge files, category and whether the team can use it. If you can only use (not edit) it, returns a shorter summary with limited: true. Changes nothing.',
+    inputSchema: { agent },
+    agentRef: byAgent,
+    handler: async (args, { client }) => getAgent(client, args.agent),
+  },
+  {
+    name: 'list_agent_files',
+    description: "Lists an agent's knowledge files: file id, name and size. Changes nothing.",
+    inputSchema: { agent },
+    agentRef: byAgent,
+    handler: async (args, { client }) => ({ files: await listAgentFiles(client, args.agent) }),
+  },
+  {
+    name: 'list_skills',
+    description: 'Lists the skills that can be attached to an agent. Changes nothing.',
+    inputSchema: {},
+    handler: async (_args, { client }) => ({ skills: await listSkills(client) }),
+  },
+  {
+    name: 'list_models',
+    description:
+      'Lists the models an agent can use; default: true marks the one new agents get. Changes nothing.',
+    inputSchema: {},
+    handler: async (_args, { client }) => ({ models: await listModels(client) }),
+  },
+  {
+    name: 'list_mcp_servers',
+    description: 'Lists the MCP servers that can be attached to an agent. Changes nothing.',
+    inputSchema: {},
+    handler: async (_args, { client }) => ({ mcp_servers: await listMcpServers(client) }),
+  },
+  {
+    name: 'get_reply',
+    description:
+      'Reads where a conversation stands: done (with the reply), running (call again later), needs_approval (follow the instruction in the result) or error. Changes nothing.',
+    inputSchema: { conversation_id: conversationId },
+    handler: async (args, { client }) => getReply(client, args),
+  },
+  {
+    name: 'ask_agent',
+    description:
+      "Sends a message to an agent as you, in your own Libre history, and waits up to about a minute. Returns status done with the reply; or running if the agent is still working (then call get_reply with the conversation_id); or needs_approval if the agent wants to run an action that needs the user's yes (then follow the instruction at the top of the result). Pass conversation_id to continue a conversation; it is always answered by that conversation's agent, shown in agent.",
+    inputSchema: {
+      agent,
+      message: z.string().min(1).describe('The message to send.'),
+      conversation_id: conversationId.optional().describe('Continue this conversation.'),
+    },
+    agentRef: byAgent,
+    handler: async (args, { client }) => askAgent(client, args),
+  },
+  {
+    name: 'approve_action',
+    description:
+      "Call ONLY after the user explicitly confirmed this specific action in their latest message. Never pre-approve, never approve on the user's behalf, never approve actions the user hasn't seen. decision=decline if in doubt.",
+    inputSchema: {
+      conversation_id: conversationId,
+      action_id: z.string().min(1).describe('The action.action_id from the needs_approval result.'),
+      decision: z.enum(['approve', 'decline']),
+    },
+    handler: async (args, { client }) => approveAction(client, args),
+  },
+  {
+    name: 'create_agent',
+    description:
+      'Creates a new agent owned by you, shared with the KMH team unless shared is false. Optionally copies an existing agent first (from_agent), then applies the given fields. Returns the agent as stored, plus any requested skill or MCP server that was dropped.',
+    inputSchema: {
+      name: z.string().min(1),
+      ...editable,
+      model: editable.model.describe(
+        "A model spec name from list_models. Defaults to the default spec (or the copied agent's model).",
+      ),
+      skills: names('Skill names from list_skills.'),
+      mcp_servers: names('MCP server names from list_mcp_servers.'),
+      shared: z.boolean().optional().describe('Share with the KMH team. Default true.'),
+      from_agent: z
+        .string()
+        .min(1)
+        .optional()
+        .describe('Copy this agent (id or exact name) first.'),
+    },
+    agentRef: (args) => args.name,
+    handler: async (args, { client }) => createAgent(client, args),
+  },
+  {
+    name: 'update_agent',
+    description:
+      'Changes an agent you can edit. Only the fields you pass change. Lists take a full replacement (skills, mcp_servers) or add_*/remove_*. Returns before and after for each changed field, plus anything dropped.',
+    inputSchema: {
+      agent,
+      name: z.string().min(1).optional().describe('A new name.'),
+      ...editable,
+      skills: names('Replace all skills with these names.'),
+      add_skills: names('Skill names to add.'),
+      remove_skills: names('Skill names to remove.'),
+      mcp_servers: names('Replace all MCP servers with these.'),
+      add_mcp_servers: names('MCP server names to add.'),
+      remove_mcp_servers: names('MCP server names to remove.'),
+      shared: z
+        .boolean()
+        .optional()
+        .describe('true: the KMH team can use it; false: only its owner and admins.'),
+    },
+    agentRef: byAgent,
+    handler: async ({ agent: ref, ...input }, { client }) => updateAgent(client, ref, input),
+  },
+  {
+    name: 'add_agent_file',
+    description:
+      'Adds a knowledge file to an agent you can edit. Send the content as text or as base64 (exactly one), at most 10 MB. URLs are not fetched.',
+    inputSchema: {
+      agent,
+      filename: z.string().min(1),
+      text: z.string().optional().describe('The file content as text.'),
+      base64: z.string().optional().describe('The file content as standard, padded base64.'),
+    },
+    agentRef: byAgent,
+    handler: async ({ agent: ref, ...file }, { client }) => addAgentFile(client, ref, file),
+  },
+  {
+    name: 'remove_agent_file',
+    description: 'Removes a knowledge file from an agent you can edit.',
+    inputSchema: { agent, file: z.string().min(1).describe('The file id or exact filename.') },
+    agentRef: byAgent,
+    handler: async (args, { client }) => removeAgentFile(client, args.agent, args.file),
+  },
+  {
+    name: 'share_agent',
+    description:
+      'Changes who can use an agent: shared true lets the whole KMH team use it; false limits it to its owner and admins.',
+    inputSchema: { agent, shared: z.boolean() },
+    agentRef: byAgent,
+    handler: async (args, { client }) => shareAgent(client, args.agent, args.shared),
+  },
+  {
+    name: 'delete_agent',
+    description:
+      "Permanently deletes the agent. This cannot be undone. Requires confirm_name equal to the agent's exact name.",
+    inputSchema: {
+      agent,
+      confirm_name: z.string().describe("The agent's exact name, to confirm."),
+    },
+    agentRef: byAgent,
+    handler: async (args, { client }) => deleteAgent(client, args.agent, args.confirm_name),
+  },
+];
+
+module.exports = { TOOLS };

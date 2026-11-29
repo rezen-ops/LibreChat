@@ -140,6 +140,7 @@ describe('askAgent', () => {
       conversation_id: 'c1',
       reply: 'Hi there',
       usage: { inputTokens: 15, outputTokens: 7 },
+      agent: { id: 'agent_1', name: 'Arrowhead' },
     });
     const [body] = posted(c, START);
     expect(body).toEqual({
@@ -169,6 +170,7 @@ describe('askAgent', () => {
           { messageId: 'm3', isCreatedByUser: true },
         ],
         'GET /api/convos/c1': { conversationId: 'c1', agent_id: 'agent_conv' },
+        'GET /api/agents/agent_conv': { id: 'agent_conv', name: 'Lyra' },
         [START]: started,
       },
       streams: { [STREAM_C1]: [final([text('Again')])] },
@@ -178,7 +180,12 @@ describe('askAgent', () => {
       { agent: 'agent_1', message: 'More', conversation_id: 'c1' },
       { waitMs: 1000 },
     );
-    expect(result).toMatchObject({ status: 'done', reply: 'Again', conversation_id: 'c1' });
+    expect(result).toMatchObject({
+      status: 'done',
+      reply: 'Again',
+      conversation_id: 'c1',
+      agent: { id: 'agent_conv', name: 'Lyra' },
+    });
     const [body] = posted(c, START);
     expect(body).toMatchObject({
       conversationId: 'c1',
@@ -186,6 +193,25 @@ describe('askAgent', () => {
       agent_id: 'agent_conv',
     });
     expect(c.calls[0].path).toBe('/api/agents/chat/status/c1');
+  });
+
+  it('names the answering agent by id alone when the caller cannot read it', async () => {
+    const c = fakeClient({
+      routes: {
+        ...agentRoute,
+        'GET /api/agents/chat/status/c1': { active: false },
+        'GET /api/messages/c1': [{ messageId: 'r1', isCreatedByUser: false }],
+        'GET /api/convos/c1': { conversationId: 'c1', agent_id: 'agent_gone' },
+        [START]: started,
+      },
+      streams: { [STREAM_C1]: [final([text('Ok')])] },
+    });
+    const result = await askAgent(
+      c,
+      { agent: 'agent_1', message: 'x', conversation_id: 'c1' },
+      { waitMs: 1000 },
+    );
+    expect(result.agent).toEqual({ id: 'agent_gone', name: null });
   });
 
   it('refuses an unknown conversation without posting', async () => {
@@ -224,6 +250,7 @@ describe('askAgent', () => {
       expect(err).toBeInstanceOf(ToolError);
       expect(err.code).toBe('conversation_busy');
       expect(err.message).toMatch(hint);
+      expect(err.message).toMatch(/this conversation is still running; use get_reply/);
       expect(posted(c, START)).toHaveLength(0);
     },
   );
@@ -303,6 +330,7 @@ describe('askAgent', () => {
       error:
         'This agent asked a question that the MCP cannot answer yet; continue in the Libre UI.',
       conversation_id: 'c1',
+      agent: { id: 'agent_1', name: 'Arrowhead' },
     });
   });
 
@@ -323,6 +351,7 @@ describe('askAgent', () => {
         status: 'running',
         conversation_id: 'c1',
         usage: { inputTokens: 4, outputTokens: 1 },
+        agent: { id: 'agent_1', name: 'Arrowhead' },
       });
       expect(c.signals[0].aborted).toBe(true);
       expect(jest.getTimerCount()).toBe(0);
@@ -390,6 +419,7 @@ describe('askAgent', () => {
       status: 'running',
       conversation_id: 'c1',
       usage: { inputTokens: 1, outputTokens: 1 },
+      agent: { id: 'agent_1', name: 'Arrowhead' },
     });
   });
 });

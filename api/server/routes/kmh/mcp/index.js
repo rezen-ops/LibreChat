@@ -1,0 +1,244 @@
+const express = require('express');
+const mongoose = require('mongoose');
+const { logger } = require('@librechat/data-schemas');
+const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
+const {
+  StreamableHTTPServerTransport,
+} = require('@modelcontextprotocol/sdk/server/streamableHttp.js');
+const { PermissionTypes, Permissions } = require('librechat-data-provider');
+const { createRequireApiKeyAuth, generateCheckAccess } = require('@librechat/api');
+const db = require('~/models');
+const { loadRoles, can } = require('./roles');
+const { createAudit } = require('./audit');
+const { createLibreClient, LibreError } = require('./libre');
+const { ToolError } = require('./agents');
+const { APPROVAL_INSTRUCTION } = require('./chat');
+const { TOOLS } = require('./tools');
+
+/**
+ * KMH: the team MCP endpoint. Stateless Streamable HTTP: every POST gets a
+ * fresh server and transport. Each tool call is role-checked, run as the
+ * caller through Libre's own routes, and written to the audit log.
+ */
+
+const AUDIT_COLLECTION = 'kmh_mcp_audit';
+const BODY_LIMIT = '15mb';
+
+const rpcError = (code, message) => ({ jsonrpc: '2.0', error: { code, message }, id: null });
+
+/** `<code>: <message>` for the AI caller; unknown errors stay in the server log. */
+function errorText(err) {
+  if (err instanceof ToolError) {
+    return `${err.code}: ${err.message}`;
+  }
+  if (err instanceof LibreError) {
+    const code = err.code === 'libre_error' ? `libre_${err.status}` : err.code;
+    return `${code}: ${err.message}`;
+  }
+  return 'internal_error: The MCP hit an unexpected error. Try again, or tell an admin.';
+}
+
+/** Agent id/name for the audit row: from the result when it names one, else from the ref. */
+function agentOf(tool, args, result) {
+  const named = result?.agent ?? result?.deleted ?? (tool.name === 'get_agent' ? result : null);
+  if (named?.id) {
+    return { agentId: named.id, agentName: named.name ?? null };
+  }
+  const ref = tool.agentRef?.(args);
+  if (!ref) {
+    return { agentId: null, agentName: null };
+  }
+  return /^agent_/.test(ref)
+    ? { agentId: ref, agentName: null }
+    : { agentId: null, agentName: ref };
+}
+
+/** Sizes and ids only: never message, reply or file text. */
+function details(args, result) {
+  const row = {};
+  if (result?.usage) {
+    row.usage = result.usage;
+  }
+  if (typeof args.message === 'string') {
+    row.messageChars = args.message.length;
+  }
+  if (typeof result?.reply === 'string') {
+    row.replyChars = result.reply.length;
+  }
+  const actionId = args.action_id ?? result?.action?.action_id;
+  if (actionId) {
+    row.actionId = actionId;
+  }
+  if (args.decision) {
+    row.decision = args.decision;
+  }
+  return row;
+}
+
+function resultText(result) {
+  const json = JSON.stringify(result, null, 2);
+  return result?.status === 'needs_approval' ? `${APPROVAL_INSTRUCTION}\n\n${json}` : json;
+}
+
+const textResult = (text, isError) => ({
+  content: [{ type: 'text', text }],
+  ...(isError ? { isError: true } : {}),
+});
+
+/** `<api key name> / <User-Agent>`, looked up once per request, only when a row is written. */
+function clientLabel(req) {
+  let label;
+  return () => {
+    label ??= (async () => {
+      const ua = req.get('user-agent');
+      let keyName;
+      try {
+        keyName = (await db.getAgentApiKeyById(req.apiKeyId, req.user.id))?.name;
+      } catch (err) {
+        logger.warn('[kmh-mcp] API key name lookup failed', err);
+      }
+      return [keyName, ua].filter(Boolean).join(' / ') || 'unknown';
+    })();
+    return label;
+  };
+}
+
+function buildServer({ roles, audit, ctx, label }) {
+  const server = new McpServer({ name: 'kmh-libre', version: '1.0.0' });
+  const { user } = ctx;
+
+  for (const tool of TOOLS) {
+    server.registerTool(
+      tool.name,
+      { description: tool.description, inputSchema: tool.inputSchema },
+      async (args) => {
+        const started = Date.now();
+        const record = async (fields) =>
+          audit.record({
+            userId: user.id,
+            email: user.email,
+            role: user.role,
+            via: ctx.via,
+            client: await label(),
+            tool: tool.name,
+            error: null,
+            ...fields,
+            durationMs: Date.now() - started,
+          });
+
+        if (!can(roles, user.role, tool.name)) {
+          const text = `Your role (${user.role ?? 'none'}) can't use ${tool.name}. Ask an admin.`;
+          await record({ ...agentOf(tool, args), outcome: 'denied', error: text });
+          return textResult(text, true);
+        }
+
+        let result;
+        try {
+          result = await tool.handler(args, ctx);
+        } catch (err) {
+          if (!(err instanceof ToolError) && !(err instanceof LibreError)) {
+            logger.error(`[kmh-mcp] ${tool.name} failed`, err);
+          }
+          const text = errorText(err);
+          await record({ ...agentOf(tool, args), ...details(args), outcome: 'error', error: text });
+          return textResult(text, true);
+        }
+
+        const failed = result?.status === 'error';
+        await record({
+          ...agentOf(tool, args, result),
+          ...details(args, result),
+          outcome: failed ? 'error' : 'ok',
+          ...(failed ? { error: result.error ?? 'error' } : {}),
+        });
+        return textResult(resultText(result), failed);
+      },
+    );
+  }
+  return server;
+}
+
+/**
+ * @param {{
+ *   roles?: Map<string, Set<string>>,
+ *   audit?: { record: (row: object) => Promise<void> },
+ *   makeClient?: typeof createLibreClient,
+ * }} [opts]
+ * @returns {Promise<import('express').Router>}
+ */
+async function initialize({ roles, audit, makeClient = createLibreClient } = {}) {
+  roles ??= loadRoles();
+  if (!audit) {
+    audit = createAudit({ collection: mongoose.connection.collection(AUDIT_COLLECTION) });
+    try {
+      await audit.ensureIndexes();
+    } catch (err) {
+      logger.error('[kmh-mcp] could not create the audit indexes', err);
+    }
+  }
+
+  const requireApiKey = createRequireApiKeyAuth({
+    validateAgentApiKey: db.validateAgentApiKey,
+    findUser: db.findUser,
+    isPrincipalActive: db.isAgentTriggerPrincipalActive,
+  });
+  const checkRemoteAgents = generateCheckAccess({
+    permissionType: PermissionTypes.REMOTE_AGENTS,
+    permissions: [Permissions.USE],
+    getRoleByName: db.getRoleByName,
+  });
+
+  const router = express.Router();
+
+  router.post(
+    '/',
+    express.json({ limit: BODY_LIMIT }),
+    requireApiKey,
+    checkRemoteAgents,
+    async (req, res) => {
+      const ctx = {
+        user: req.user,
+        client: makeClient({ userId: req.user.id, callerIp: req.ip }),
+        via: null,
+      };
+      const server = buildServer({ roles, audit, ctx, label: clientLabel(req) });
+      const transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined,
+        enableJsonResponse: true,
+      });
+      res.on('close', () => {
+        transport.close();
+        server.close();
+      });
+      try {
+        await server.connect(transport);
+        await transport.handleRequest(req, res, req.body);
+      } catch (err) {
+        logger.error('[kmh-mcp] request failed', err);
+        if (!res.headersSent) {
+          res.status(500).json(rpcError(-32603, 'Internal server error'));
+        }
+      }
+    },
+  );
+
+  const notAllowed = (_req, res) =>
+    res.status(405).set('Allow', 'POST').json(rpcError(-32000, 'Method not allowed.'));
+  router.get('/', notAllowed);
+  router.delete('/', notAllowed);
+
+  // Body errors (too large, bad JSON) answer here as JSON-RPC, not through the app's 500 handler.
+  router.use((err, _req, res, next) => {
+    if (err?.type === 'entity.too.large') {
+      return res.status(413).json(rpcError(-32600, `Request body is larger than ${BODY_LIMIT}.`));
+    }
+    if (err?.type === 'entity.parse.failed') {
+      return res.status(400).json(rpcError(-32700, 'Parse error: the body is not valid JSON.'));
+    }
+    return next(err);
+  });
+
+  return router;
+}
+
+module.exports = { initialize };
