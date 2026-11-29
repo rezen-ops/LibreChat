@@ -301,9 +301,22 @@ async function answeringAgent(client, agentId, resolved) {
   return agentById(client, agentId);
 }
 
-/** Adds the conversation's agent to a result when it is known. */
+/**
+ * Adds the conversation's agent to a result when it is known. It is only a
+ * label: a failed lookup keeps the id alone, never failing the result.
+ */
 async function withAgent(client, agentId, result) {
-  return agentId ? { ...result, agent: await agentById(client, agentId) } : result;
+  if (!agentId) {
+    return result;
+  }
+  try {
+    return { ...result, agent: await agentById(client, agentId) };
+  } catch (err) {
+    if (err instanceof LibreError) {
+      return { ...result, agent: { id: agentId, name: null } };
+    }
+    throw err;
+  }
 }
 
 /**
@@ -380,7 +393,15 @@ async function snapshot(client, { conversation_id } = {}) {
 /** The get_reply tool: the snapshot, naming the conversation's agent when known. */
 async function getReply(client, args = {}) {
   const result = await snapshot(client, args);
-  return withAgent(client, await conversationAgentId(client, args.conversation_id), result);
+  let agentId;
+  try {
+    agentId = await conversationAgentId(client, args.conversation_id);
+  } catch (err) {
+    if (!(err instanceof LibreError)) {
+      throw err;
+    }
+  }
+  return withAgent(client, agentId, result);
 }
 
 /**

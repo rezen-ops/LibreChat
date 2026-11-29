@@ -508,6 +508,19 @@ describe('getReply', () => {
     });
   });
 
+  it('a failed conversation lookup leaves the agent out instead of failing', async () => {
+    const c = fakeClient({
+      routes: {
+        'GET /api/agents/chat/status/c1': { active: true, status: 'running' },
+        'GET /api/convos/c1': new LibreError('upstream down', { status: 502 }),
+      },
+    });
+    await expect(getReply(c, { conversation_id: 'c1' })).resolves.toEqual({
+      status: 'running',
+      conversation_id: 'c1',
+    });
+  });
+
   it('refuses an unknown conversation', async () => {
     const c = fakeClient({
       routes: { 'GET /api/agents/chat/status/c1': { active: false }, 'GET /api/messages/c1': [] },
@@ -568,6 +581,28 @@ describe('approveAction', () => {
       conversation_id: 'c1',
       reply: 'OK, not filed.',
       usage: { inputTokens: 3, outputTokens: 2 },
+      agent: { id: 'agent_1', name: null },
+    });
+  });
+
+  it('a failed agent-name lookup never hides a done approval', async () => {
+    const c = fakeClient({
+      routes: {
+        'GET /api/agents/agent_1': new LibreError('upstream down', { status: 502 }),
+        'GET /api/agents/chat/status/c1': paused(stratosAction()),
+        'GET /api/convos/c1': { conversationId: 'c1', agent_id: 'agent_1' },
+        [RESUME]: { status: 'resuming' },
+      },
+      streams: { [RESUME_STREAM_C1]: [final([text('Filed.')])] },
+    });
+    const result = await approveAction(
+      c,
+      { conversation_id: 'c1', action_id: 'act_1', decision: 'approve' },
+      { waitMs: 1000 },
+    );
+    expect(result).toMatchObject({
+      status: 'done',
+      reply: 'Filed.',
       agent: { id: 'agent_1', name: null },
     });
   });

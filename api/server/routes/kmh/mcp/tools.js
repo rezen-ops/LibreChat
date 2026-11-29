@@ -53,7 +53,7 @@ const TOOLS = [
   {
     name: 'get_agent',
     description:
-      'Shows one agent: instructions, model, parameters, skills, MCP servers, knowledge files, category and whether the team can use it. If you can only use (not edit) it, returns a shorter summary with limited: true. Changes nothing.',
+      'Shows one agent: instructions, model, parameters, skills, MCP servers, knowledge files, category and whether the team can use it (shared; null when you cannot see its sharing). If you can only use (not edit) it, returns a shorter summary with limited: true. Changes nothing.',
     inputSchema: { agent },
     agentRef: byAgent,
     handler: async (args, { client }) => getAgent(client, args.agent),
@@ -117,7 +117,7 @@ const TOOLS = [
   {
     name: 'create_agent',
     description:
-      'Creates a new agent owned by you, shared with the KMH team unless shared is false. Optionally copies an existing agent first (from_agent), then applies the given fields. Returns the agent as stored, plus any requested skill or MCP server that was dropped.',
+      'Creates a new agent owned by you, shared with the KMH team unless shared is false (or your role cannot share). Optionally copies an existing agent first (from_agent), then applies the given fields. Returns the agent as stored, plus any requested skill or MCP server that was dropped.',
     inputSchema: {
       name: z.string().min(1),
       ...editable,
@@ -126,7 +126,10 @@ const TOOLS = [
       ),
       skills: names('Skill names from list_skills.'),
       mcp_servers: names('MCP server names from list_mcp_servers.'),
-      shared: z.boolean().optional().describe('Share with the KMH team. Default true.'),
+      shared: z
+        .boolean()
+        .optional()
+        .describe('Share with the KMH team. Default true; only roles that can share may set it.'),
       from_agent: z
         .string()
         .min(1)
@@ -153,7 +156,9 @@ const TOOLS = [
       shared: z
         .boolean()
         .optional()
-        .describe('true: the KMH team can use it; false: only its owner and admins.'),
+        .describe(
+          'true: the KMH team can use it; false: only its owner and admins. Only roles that can share may set it.',
+        ),
     },
     agentRef: byAgent,
     handler: async ({ agent: ref, ...input }, { client }) => updateAgent(client, ref, input),
