@@ -1,0 +1,151 @@
+const { createLibreClient, LibreError, USER_AGENT } = require('../libre');
+
+const UA =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 KMH-MCP/1';
+
+const jsonRes = (body, status = 200) =>
+  new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  });
+const sseRes = (text) =>
+  new Response(text, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+
+function make(fetchImpl, extra = {}) {
+  const fetch = jest.fn(fetchImpl);
+  const mintToken = jest.fn(() => 'tok-123');
+  const client = createLibreClient({
+    userId: 'u1',
+    callerIp: '203.0.113.9',
+    baseUrl: 'http://127.0.0.1:3080',
+    fetch,
+    mintToken,
+    ...extra,
+  });
+  return { client, fetch, mintToken };
+}
+
+describe('libre loopback client', () => {
+  it('exports the UA string verbatim', () => {
+    expect(USER_AGENT).toBe(UA);
+  });
+
+  it('sends auth, UA, forwarded ip and protocol headers on every call, minting once', async () => {
+    const { client, fetch, mintToken } = make(async () => jsonRes({ ok: true }));
+    await client.json('GET', '/api/agents');
+    await client.json('POST', '/api/agents', { body: { a: 1 } });
+    await client.form('/api/files', new FormData());
+    expect(mintToken).toHaveBeenCalledTimes(1);
+    expect(mintToken).toHaveBeenCalledWith('u1');
+    for (const [, init] of fetch.mock.calls) {
+      expect(init.headers.Authorization).toBe('Bearer tok-123');
+      expect(init.headers['User-Agent']).toBe(UA);
+      expect(init.headers['X-Forwarded-For']).toBe('203.0.113.9');
+      expect(init.headers['X-LibreChat-Generation-Protocol']).toBe('2');
+    }
+  });
+
+  it('sets Content-Type only for json bodies, never for form', async () => {
+    const { client, fetch } = make(async () => jsonRes({}));
+    await client.json('GET', '/a');
+    await client.json('POST', '/b', { body: { x: 1 }, query: { q: 'y z' } });
+    await client.form('/c', new FormData());
+    const [get, post, form] = fetch.mock.calls;
+    expect(get[1].headers['Content-Type']).toBeUndefined();
+    expect(post[1].headers['Content-Type']).toBe('application/json');
+    expect(post[1].body).toBe('{"x":1}');
+    expect(post[0]).toBe('http://127.0.0.1:3080/b?q=y+z');
+    expect(form[1].headers['Content-Type']).toBeUndefined();
+    expect(form[1].method).toBe('POST');
+  });
+
+  it('throws LibreError with status and message on a 404 JSON error', async () => {
+    const { client } = make(async () => jsonRes({ error: 'Agent not found' }, 404));
+    const err = await client.json('GET', '/api/agents/x').catch((e) => e);
+    expect(err).toBeInstanceOf(LibreError);
+    expect(err.status).toBe(404);
+    expect(err.message).toBe('Agent not found');
+  });
+
+  it('throws libre_rejected for a 200 handleError SSE body', async () => {
+    const { client } = make(async () =>
+      sseRes('event: error\ndata: {"message":"Illegal request"}\n\n'),
+    );
+    const err = await client.json('POST', '/api/x', { body: {} }).catch((e) => e);
+    expect(err).toBeInstanceOf(LibreError);
+    expect(err.code).toBe('libre_rejected');
+    expect(err.message).toContain('Illegal request');
+  });
+
+  it('throws libre_rejected for a 200 denyRequest created+final error body (form too)', async () => {
+    const body =
+      'event: message\ndata: {"message":{"text":"hi"},"created":true}\n\n' +
+      'event: message\ndata: {"final":true,"error":true,"text":"Moderated"}\n\n';
+    const { client } = make(async () => sseRes(body));
+    for (const p of [
+      client.json('POST', '/api/x', { body: {} }),
+      client.form('/api/y', new FormData()),
+    ]) {
+      const err = await p.catch((e) => e);
+      expect(err).toBeInstanceOf(LibreError);
+      expect(err.code).toBe('libre_rejected');
+    }
+  });
+
+  it('listAll follows cursors across 3 pages and never resends a cursor', async () => {
+    const pages = [
+      { data: [1, 2], has_more: true, after: 'c1' },
+      { data: [3], has_more: true, after: 'c2' },
+      { data: [4], has_more: false, after: 'c2' },
+    ];
+    let i = 0;
+    const { client, fetch } = make(async () => jsonRes(pages[i++]));
+    expect(await client.listAll('/api/agents', 'data')).toEqual([1, 2, 3, 4]);
+    const urls = fetch.mock.calls.map((c) => c[0]);
+    expect(urls[0]).toBe('http://127.0.0.1:3080/api/agents?limit=100');
+    expect(urls[1]).toContain('cursor=c1');
+    expect(urls[2]).toContain('cursor=c2');
+    expect(urls[1]).toContain('limit=100');
+  });
+
+  it('listAll reads page[itemsKey] and stops if the server repeats the cursor', async () => {
+    const { client, fetch } = make(async () =>
+      jsonRes({ items: [9], has_more: true, after: 'same' }),
+    );
+    const out = await client.listAll('/api/x', 'items');
+    expect(out).toEqual([9, 9]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('stream yields parsed frames across chunk boundaries', async () => {
+    const enc = new TextEncoder();
+    const chunks = [
+      'event: mess',
+      'age\ndata: {"a":',
+      '1}\n\nevent: error\nda',
+      'ta: {"m":"x"}\n\n',
+    ];
+    const body = new ReadableStream({
+      start(c) {
+        chunks.forEach((s) => c.enqueue(enc.encode(s)));
+        c.close();
+      },
+    });
+    const { client, fetch } = make(async () => new Response(body, { status: 200 }));
+    const out = [];
+    for await (const f of client.stream('/api/agents/chat/stream/abc')) out.push(f);
+    expect(out).toEqual([
+      { event: 'message', data: { a: 1 } },
+      { event: 'error', data: { m: 'x' } },
+    ]);
+    expect(fetch.mock.calls[0][1].headers.Accept).toBe('text/event-stream');
+  });
+
+  it('stream throws LibreError on a non-2xx open', async () => {
+    const { client } = make(async () => jsonRes({ error: 'nope' }, 403));
+    const it = client.stream('/s')[Symbol.asyncIterator]();
+    const err = await it.next().catch((e) => e);
+    expect(err).toBeInstanceOf(LibreError);
+    expect(err.status).toBe(403);
+  });
+});
