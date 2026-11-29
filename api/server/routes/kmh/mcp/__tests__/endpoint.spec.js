@@ -381,22 +381,22 @@ describe('POST /mcp', () => {
     const client = fakeClient({
       routes: {
         'GET /api/agents/agent_1': ARROWHEAD,
-        FORM: { file_id: 'f1', filename: 'big.bin' },
+        FORM: { file_id: 'f1', filename: 'big.pdf' },
       },
     });
     const { build } = setup(client);
     const app = await build();
     const ok = await callTool(app, 'add_agent_file', {
       agent: 'agent_1',
-      filename: 'big.bin',
+      filename: 'big.pdf',
       base64: 'A'.repeat(12 * 1024 * 1024),
     });
     expect(ok.status).toBe(200);
-    expect(JSON.parse(textOf(ok))).toEqual({ file_id: 'f1', filename: 'big.bin' });
+    expect(JSON.parse(textOf(ok))).toEqual({ file_id: 'f1', filename: 'big.pdf' });
 
     const tooBig = await callTool(app, 'add_agent_file', {
       agent: 'agent_1',
-      filename: 'huge.bin',
+      filename: 'huge.pdf',
       base64: 'A'.repeat(16 * 1024 * 1024),
     });
     expect(tooBig.status).toBe(413);
@@ -408,7 +408,7 @@ describe('POST /mcp', () => {
     const res = await callTool(
       await build(),
       'add_agent_file',
-      { agent: 'agent_1', filename: 'huge.bin', base64: 'A'.repeat(16 * 1024 * 1024) },
+      { agent: 'agent_1', filename: 'huge.pdf', base64: 'A'.repeat(16 * 1024 * 1024) },
       null,
     );
     expect(res.status).toBe(401);

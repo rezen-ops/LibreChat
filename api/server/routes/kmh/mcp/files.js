@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const mime = require('mime');
 const { ToolError, resolveAgent } = require('./agents');
 
 /**
@@ -11,6 +12,8 @@ const MAX_BYTES = 10 * 1024 * 1024;
 const TOOL_RESOURCE = 'file_search';
 // Flat character-class check (a grouped repeat overflows the regex stack on big input).
 const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
+const COMMON_EXTENSIONS = 'txt, md, csv, json, html, pdf, docx, xlsx, pptx';
+const OCTET_STREAM = 'application/octet-stream';
 
 async function listRaw(client, agent) {
   const files = await client.json('GET', `/api/files/agent/${encodeURIComponent(agent.id)}`);
@@ -44,6 +47,24 @@ function tooLarge() {
   return new ToolError('file_too_large', 'File is larger than the 10 MB limit.');
 }
 
+/**
+ * The MIME type Libre's upload check sees (it rejects application/octet-stream).
+ * Text with an unknown extension is plain text; unknown binary is refused.
+ */
+function mimeTypeOf(filename, isText) {
+  const type = mime.getType(filename);
+  if (type && type !== OCTET_STREAM) {
+    return type;
+  }
+  if (isText) {
+    return 'text/plain';
+  }
+  throw new ToolError(
+    'unsupported_file_type',
+    `Can't tell the file type of "${filename}" from its extension. Use a supported extension, such as ${COMMON_EXTENSIONS}.`,
+  );
+}
+
 async function addAgentFile(client, ref, { filename, text, base64 } = {}) {
   if (typeof filename !== 'string' || !filename.trim()) {
     throw new ToolError('bad_input', 'filename is required.');
@@ -63,6 +84,7 @@ async function addAgentFile(client, ref, { filename, text, base64 } = {}) {
       throw tooLarge();
     }
   }
+  const type = mimeTypeOf(filename, base64 === undefined);
   const agent = await resolveAgent(client, ref);
   const fileId = crypto.randomUUID();
   const form = new FormData();
@@ -70,7 +92,7 @@ async function addAgentFile(client, ref, { filename, text, base64 } = {}) {
   form.append('file_id', fileId);
   form.append('agent_id', agent.id);
   form.append('tool_resource', TOOL_RESOURCE);
-  form.append('file', new Blob([bytes]), encodeURIComponent(filename));
+  form.append('file', new Blob([bytes], { type }), encodeURIComponent(filename));
   const res = await client.form('/api/files', form);
   return { file_id: res?.file_id ?? fileId, filename: res?.filename ?? filename };
 }

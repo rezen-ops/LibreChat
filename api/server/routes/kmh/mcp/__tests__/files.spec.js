@@ -65,6 +65,7 @@ describe('addAgentFile', () => {
     );
     const file = fd.get('file');
     expect(file.name).toBe('hello%20world.txt');
+    expect(file.type).toBe('text/plain');
     expect(await file.text()).toBe('hello');
     expect(out).toEqual({ file_id: fd.get('file_id'), filename: 'hello.txt' });
   });
@@ -72,11 +73,49 @@ describe('addAgentFile', () => {
   it('accepts valid base64', async () => {
     const client = fakeClient();
     await addAgentFile(client, 'agent_abc', {
-      filename: 'x.bin',
+      filename: 'x.pdf',
       base64: Buffer.from('hi!').toString('base64'),
     });
-    expect(await client.form.mock.calls[0][1].get('file').text()).toBe('hi!');
+    const file = client.form.mock.calls[0][1].get('file');
+    expect(await file.text()).toBe('hi!');
+    expect(file.type).toBe('application/pdf');
   });
+
+  it.each([
+    ['notes.md', 'text/markdown'],
+    ['data.csv', 'text/csv'],
+    ['data.json', 'application/json'],
+    ['page.html', 'text/html'],
+    ['brief.pdf', 'application/pdf'],
+    ['Brief.DOCX', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'],
+    ['sheet.xlsx', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'],
+    ['deck.pptx', 'application/vnd.openxmlformats-officedocument.presentationml.presentation'],
+  ])('sends %s as %s', async (filename, type) => {
+    const client = fakeClient();
+    await addAgentFile(client, 'agent_abc', { filename, base64: 'aGk=' });
+    expect(client.form.mock.calls[0][1].get('file').type).toBe(type);
+  });
+
+  it.each(['README', 'notes.zzz', 'blob.bin'])(
+    'sends text with an unknown extension (%s) as text/plain',
+    async (filename) => {
+      const client = fakeClient();
+      await addAgentFile(client, 'agent_abc', { filename, text: 'hi' });
+      expect(client.form.mock.calls[0][1].get('file').type).toBe('text/plain');
+    },
+  );
+
+  it.each(['README', 'notes.zzz', 'blob.bin'])(
+    'refuses base64 with an unknown extension (%s) without uploading',
+    async (filename) => {
+      const client = fakeClient();
+      const err = await codeOf(addAgentFile(client, 'agent_abc', { filename, base64: 'aGk=' }));
+      expect(err).toBeInstanceOf(ToolError);
+      expect(err.code).toBe('unsupported_file_type');
+      expect(err.message).toMatch(/txt, md, csv, json, html, pdf, docx, xlsx, pptx/);
+      expect(client.form).not.toHaveBeenCalled();
+    },
+  );
 
   it('rejects base64 decoding past 10 MB without uploading', async () => {
     const client = fakeClient();
@@ -90,7 +129,7 @@ describe('addAgentFile', () => {
   it('accepts exactly 10 MB', async () => {
     const client = fakeClient();
     const ok = Buffer.alloc(10 * 1024 * 1024).toString('base64');
-    await addAgentFile(client, 'agent_abc', { filename: 'x', base64: ok });
+    await addAgentFile(client, 'agent_abc', { filename: 'x.pdf', base64: ok });
     expect(client.form).toHaveBeenCalledTimes(1);
   });
 
