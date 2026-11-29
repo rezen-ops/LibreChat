@@ -1,5 +1,6 @@
 const crypto = require('crypto');
 const mime = require('mime');
+const { LibreError } = require('./libre');
 const { ToolError, resolveAgent } = require('./agents');
 
 /**
@@ -15,14 +16,31 @@ const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 const COMMON_EXTENSIONS = 'txt, md, csv, json, html, pdf, docx, xlsx, pptx';
 const OCTET_STREAM = 'application/octet-stream';
 
-async function listRaw(client, agent) {
-  const files = await client.json('GET', `/api/files/agent/${encodeURIComponent(agent.id)}`);
-  return Array.isArray(files) ? files : [];
+/**
+ * The agent's knowledge files. Libre lists files of every tool resource, so
+ * keep the file_search ones; without EDIT /expanded is 403 and the list is
+ * all there is.
+ */
+async function knowledgeFiles(client, agent) {
+  const id = encodeURIComponent(agent.id);
+  const rows = await client.json('GET', `/api/files/agent/${id}`);
+  const files = Array.isArray(rows) ? rows : [];
+  let full;
+  try {
+    full = await client.json('GET', `/api/agents/${id}/expanded`);
+  } catch (err) {
+    if (err instanceof LibreError && err.status === 403) {
+      return files;
+    }
+    throw err;
+  }
+  const ids = new Set(full?.tool_resources?.[TOOL_RESOURCE]?.file_ids ?? []);
+  return files.filter((f) => ids.has(f.file_id));
 }
 
 async function listAgentFiles(client, ref) {
   const agent = await resolveAgent(client, ref);
-  const files = await listRaw(client, agent);
+  const files = await knowledgeFiles(client, agent);
   return files.map(({ file_id, filename, bytes }) => ({ file_id, filename, bytes }));
 }
 
@@ -100,7 +118,7 @@ async function addAgentFile(client, ref, { filename, text, base64 } = {}) {
 async function removeAgentFile(client, ref, file) {
   const wanted = String(file ?? '').trim();
   const agent = await resolveAgent(client, ref);
-  const files = await listRaw(client, agent);
+  const files = await knowledgeFiles(client, agent);
   let matches = files.filter((f) => f.file_id === wanted);
   if (matches.length === 0) {
     matches = files.filter((f) => f.filename === wanted);
@@ -116,9 +134,16 @@ async function removeAgentFile(client, ref, file) {
     );
   }
   const { file_id, filepath } = matches[0];
-  await client.json('DELETE', '/api/files', {
+  const res = await client.json('DELETE', '/api/files', {
     body: { files: [{ file_id, filepath }], agent_id: agent.id, tool_resource: TOOL_RESOURCE },
   });
+  // Libre answers 204 with no body when it found nothing it could delete.
+  if (!res) {
+    throw new ToolError(
+      'file_not_removed',
+      `Libre did not remove "${wanted}"; it may have no stored path. Check list_agent_files.`,
+    );
+  }
   return { removed: file_id };
 }
 

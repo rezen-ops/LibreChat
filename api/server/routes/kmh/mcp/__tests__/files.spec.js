@@ -8,8 +8,16 @@ const FILES = [
   { file_id: 'f2', filename: 'b.pdf', bytes: 9, filepath: '/uploads/u/b.pdf' },
 ];
 
-function fakeClient(files = FILES) {
+/**
+ * expanded: the /expanded read (an Error is thrown); defaults to every
+ * listed file being a knowledge (file_search) file.
+ */
+function fakeClient(files = FILES, { expanded, deleted = { message: 'ok' } } = {}) {
   const calls = [];
+  const full = expanded ?? {
+    ...AGENT,
+    tool_resources: { file_search: { file_ids: files.map((f) => f.file_id) } },
+  };
   return {
     calls,
     json: jest.fn(async (method, path, opts) => {
@@ -17,11 +25,17 @@ function fakeClient(files = FILES) {
       if (method === 'GET' && path === '/api/agents/agent_abc') {
         return AGENT;
       }
+      if (method === 'GET' && path === '/api/agents/agent_abc/expanded') {
+        if (full instanceof Error) {
+          throw full;
+        }
+        return full;
+      }
       if (method === 'GET' && path === '/api/files/agent/agent_abc') {
         return files;
       }
       if (method === 'DELETE' && path === '/api/files') {
-        return { message: 'ok' };
+        return deleted;
       }
       throw new LibreError(`no route ${method} ${path}`, { status: 404 });
     }),
@@ -45,6 +59,19 @@ describe('listAgentFiles', () => {
       { file_id: 'f1', filename: 'a.txt', bytes: 5 },
       { file_id: 'f2', filename: 'b.pdf', bytes: 9 },
     ]);
+  });
+});
+
+describe('listAgentFiles: knowledge only', () => {
+  it('leaves out files attached for other tools', async () => {
+    const client = fakeClient(FILES, {
+      expanded: {
+        ...AGENT,
+        tool_resources: { file_search: { file_ids: ['f1'] }, execute_code: { file_ids: ['f2'] } },
+      },
+    });
+    const out = await listAgentFiles(client, 'agent_abc');
+    expect(out.files ?? out).toEqual([{ file_id: 'f1', filename: 'a.txt', bytes: 5 }]);
   });
 });
 
@@ -194,6 +221,36 @@ describe('removeAgentFile', () => {
     expect(err.code).toBe('file_not_found');
     expect(client.calls.some((c) => c.method === 'DELETE')).toBe(false);
   });
+
+  const codeFileOnly = {
+    ...AGENT,
+    tool_resources: { file_search: { file_ids: ['f1'] }, execute_code: { file_ids: ['f2'] } },
+  };
+
+  it('does not "remove" a file that is not a knowledge file', async () => {
+    const client = fakeClient(FILES, { expanded: codeFileOnly });
+    const err = await codeOf(removeAgentFile(client, 'agent_abc', 'b.pdf'));
+    expect(err).toBeInstanceOf(ToolError);
+    expect(err.code).toBe('file_not_found');
+    expect(client.calls.some((c) => c.method === 'DELETE')).toBe(false);
+  });
+
+  it('falls back to the listed files when /expanded is 403', async () => {
+    const client = fakeClient(FILES, {
+      expanded: new LibreError('Forbidden', { status: 403 }),
+    });
+    expect(await removeAgentFile(client, 'agent_abc', 'b.pdf')).toMatchObject({ removed: 'f2' });
+  });
+
+  it.each([null, ''])(
+    'treats an empty DELETE answer (%j, as on 204) as file_not_removed',
+    async (body) => {
+      const client = fakeClient(FILES, { deleted: body });
+      const err = await codeOf(removeAgentFile(client, 'agent_abc', 'a.txt'));
+      expect(err).toBeInstanceOf(ToolError);
+      expect(err.code).toBe('file_not_removed');
+    },
+  );
 
   it('refuses an ambiguous filename', async () => {
     const dup = [FILES[0], { ...FILES[0], file_id: 'f3' }];
