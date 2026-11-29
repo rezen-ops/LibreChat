@@ -9,6 +9,7 @@ const { generateShortLivedToken } = require('@librechat/api');
 const USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36 KMH-MCP/1';
 const PAGE_LIMIT = 100;
+const MAX_PAGES = 1000;
 
 class LibreError extends Error {
   /**
@@ -56,14 +57,15 @@ function messageOf(data, fallback) {
   if (typeof data === 'string' && data) {
     return data;
   }
-  const m = data && (data.error ?? data.message ?? data.text);
-  if (typeof m === 'string' && m) {
-    return m;
-  }
-  if (m && typeof m.message === 'string') {
-    return m.message;
-  }
-  return fallback;
+  const candidates = [
+    data?.error,
+    data?.error?.message,
+    data?.message,
+    data?.message?.text,
+    data?.text,
+    data?.responseMessage?.text,
+  ];
+  return candidates.find((m) => typeof m === 'string' && m) ?? fallback;
 }
 
 /**
@@ -105,14 +107,15 @@ function createLibreClient({
     return {
       Authorization: `Bearer ${token}`,
       'User-Agent': USER_AGENT,
-      'X-Forwarded-For': callerIp,
+      ...(callerIp ? { 'X-Forwarded-For': callerIp } : {}),
       'X-LibreChat-Generation-Protocol': '2',
       ...extra,
     };
   }
 
   function url(path, query) {
-    const qs = query ? new URLSearchParams(query).toString() : '';
+    const defined = Object.entries(query ?? {}).filter(([, v]) => v !== undefined && v !== null);
+    const qs = new URLSearchParams(defined).toString();
     return `${baseUrl}${path}${qs ? `${path.includes('?') ? '&' : '?'}${qs}` : ''}`;
   }
 
@@ -147,7 +150,7 @@ function createLibreClient({
     }
   }
 
-  function json(method, path, { body, query } = {}) {
+  async function json(method, path, { body, query } = {}) {
     const hasBody = body !== undefined;
     return send(
       path,
@@ -164,7 +167,7 @@ function createLibreClient({
   }
 
   /** Multipart upload; fetch sets the Content-Type boundary itself. */
-  function form(path, formData) {
+  async function form(path, formData) {
     return send(path, {
       method: 'POST',
       headers: headers({ Accept: 'application/json' }),
@@ -176,7 +179,7 @@ function createLibreClient({
     const items = [];
     const seen = new Set();
     let cursor;
-    for (;;) {
+    for (let n = 0; n < MAX_PAGES; n++) {
       const query = { limit: String(PAGE_LIMIT), ...(cursor ? { cursor } : {}) };
       const page = await json('GET', path, { query });
       items.push(...(page?.[itemsKey] ?? page?.data ?? []));
@@ -187,6 +190,7 @@ function createLibreClient({
       seen.add(next);
       cursor = next;
     }
+    throw new LibreError(`Too many pages listing ${path}`, { code: 'libre_too_many_pages' });
   }
 
   /** Yields { event, data } per SSE frame. Error frames are yielded, not thrown. */

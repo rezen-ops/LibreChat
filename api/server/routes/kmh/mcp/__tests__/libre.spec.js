@@ -89,7 +89,25 @@ describe('libre loopback client', () => {
       const err = await p.catch((e) => e);
       expect(err).toBeInstanceOf(LibreError);
       expect(err.code).toBe('libre_rejected');
+      expect(err.message).toContain('Moderated');
     }
+  });
+
+  it.each([
+    ['{"message":"Illegal request"}', 'Illegal request'],
+    ['{"error":"Banned"}', 'Banned'],
+  ])('keeps the reason from an error frame %s', async (data, expected) => {
+    const { client } = make(async () => sseRes(`event: error\ndata: ${data}\n\n`));
+    const err = await client.json('GET', '/x').catch((e) => e);
+    expect(err.code).toBe('libre_rejected');
+    expect(err.message).toContain(expected);
+  });
+
+  it('omits X-Forwarded-For without a caller ip and skips undefined query values', async () => {
+    const { client, fetch } = make(async () => jsonRes({}), { callerIp: undefined });
+    await client.json('GET', '/x', { query: { a: undefined, b: '1' } });
+    expect(fetch.mock.calls[0][0]).toBe('http://127.0.0.1:3080/x?b=1');
+    expect(fetch.mock.calls[0][1].headers['X-Forwarded-For']).toBeUndefined();
   });
 
   it('listAll follows cursors across 3 pages and never resends a cursor', async () => {
