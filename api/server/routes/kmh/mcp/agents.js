@@ -29,6 +29,11 @@ function mcpServerOf(toolKey) {
   return i === -1 ? null : toolKey.slice(i + MCP_DELIMITER.length) || null;
 }
 
+/** The target agent as tool results (and so the audit) name it. */
+function agentRef(agent, name = agent.name) {
+  return { id: agent.id, name: name ?? null };
+}
+
 function ownerOf(agent) {
   return agent.owner_contact?.name ?? agent.author ?? 'unknown owner';
 }
@@ -319,7 +324,7 @@ async function shareAgent(client, ref, shared) {
     };
     await client.json('PUT', `/api/permissions/agent/${mongoId}`, { body });
   }
-  return { shared };
+  return { agent: agentRef(agent), shared };
 }
 
 const COPIED_FIELDS = [
@@ -542,16 +547,23 @@ async function updateAgent(client, ref, input = {}) {
       shareError = err.message;
     }
   }
-  return { changes, dropped: uniq(dropped), ...(shareError && { share_error: shareError }) };
+  return {
+    agent: agentRef(found, after.name ?? found.name),
+    changes,
+    dropped: uniq(dropped),
+    ...(shareError && { share_error: shareError }),
+  };
 }
 
 async function deleteAgent(client, ref, confirmName) {
   const agent = await resolveAgent(client, ref);
   if (confirmName !== agent.name) {
-    throw new ToolError(
+    const err = new ToolError(
       'confirm_mismatch',
       `confirm_name must equal the agent's exact name, "${agent.name}". Nothing was deleted.`,
     );
+    err.agent = agentRef(agent);
+    throw err;
   }
   await client.json('DELETE', agentPath(agent.id));
   return { deleted: { id: agent.id, name: agent.name } };
@@ -559,6 +571,7 @@ async function deleteAgent(client, ref, confirmName) {
 
 module.exports = {
   ToolError,
+  agentRef,
   resolveAgent,
   listAgents,
   getAgent,

@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 const mime = require('mime');
 const { LibreError } = require('./libre');
-const { ToolError, resolveAgent } = require('./agents');
+const { ToolError, agentRef, resolveAgent } = require('./agents');
 
 /**
  * KMH: an agent's knowledge files (tool_resource 'file_search'), through
@@ -41,7 +41,10 @@ async function knowledgeFiles(client, agent) {
 async function listAgentFiles(client, ref) {
   const agent = await resolveAgent(client, ref);
   const files = await knowledgeFiles(client, agent);
-  return files.map(({ file_id, filename, bytes }) => ({ file_id, filename, bytes }));
+  return {
+    agent: agentRef(agent),
+    files: files.map(({ file_id, filename, bytes }) => ({ file_id, filename, bytes })),
+  };
 }
 
 /** Strictly decode base64, checking the size from the text before allocating. */
@@ -112,7 +115,11 @@ async function addAgentFile(client, ref, { filename, text, base64 } = {}) {
   form.append('tool_resource', TOOL_RESOURCE);
   form.append('file', new Blob([bytes], { type }), encodeURIComponent(filename));
   const res = await client.form('/api/files', form);
-  return { file_id: res?.file_id ?? fileId, filename: res?.filename ?? filename };
+  return {
+    agent: agentRef(agent),
+    file_id: res?.file_id ?? fileId,
+    filename: res?.filename ?? filename,
+  };
 }
 
 async function removeAgentFile(client, ref, file) {
@@ -144,7 +151,7 @@ async function removeAgentFile(client, ref, file) {
       `Libre did not remove "${wanted}"; it may have no stored path. Check list_agent_files.`,
     );
   }
-  return { removed: file_id };
+  return { agent: agentRef(agent), removed: file_id };
 }
 
 module.exports = { listAgentFiles, addAgentFile, removeAgentFile };

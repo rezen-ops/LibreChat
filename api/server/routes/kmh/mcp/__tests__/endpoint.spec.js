@@ -351,6 +351,79 @@ describe('POST /mcp', () => {
     });
   });
 
+  describe('audit rows name the target agent', () => {
+    const FULL = {
+      id: 'agent_1',
+      _id: 'm1',
+      name: 'Arrowhead',
+      tools: [],
+      tool_resources: { file_search: { file_ids: ['f1'] } },
+    };
+    const routes = {
+      'GET /api/agents/agent_1': FULL,
+      'GET /api/agents/agent_1/expanded': FULL,
+      LIST: [FULL],
+      'GET /api/files/agent/agent_1': [{ file_id: 'f1', filename: 'a.txt', filepath: '/u/a.txt' }],
+      'GET /api/mcp/tools': { servers: {} },
+      'PATCH /api/agents/agent_1': {},
+      'GET /api/permissions/agent/m1': { principals: [] },
+      'GET /api/permissions/agent/roles': [{ accessRoleId: 'agent_viewer' }],
+      'PUT /api/permissions/agent/m1': {},
+      'DELETE /api/files': { message: 'ok' },
+      FORM: { file_id: 'f9', filename: 'n.txt' },
+    };
+    const calls = {
+      update_agent: { description: 'new' },
+      share_agent: { shared: true },
+      add_agent_file: { filename: 'n.txt', text: 'hi' },
+      remove_agent_file: { file: 'a.txt' },
+      list_agent_files: {},
+    };
+    const cases = Object.entries(calls).flatMap(([tool, args]) => [
+      [tool, 'id', { agent: 'agent_1', ...args }],
+      [tool, 'name', { agent: 'Arrowhead', ...args }],
+    ]);
+
+    it.each(cases)('%s by %s', async (tool, _by, args) => {
+      const { build, audit } = setup(fakeClient({ routes }));
+      const res = await callTool(await build(), tool, args);
+      expect(res.body.result.isError).toBeFalsy();
+      expect(JSON.parse(textOf(res)).agent).toEqual({ id: 'agent_1', name: 'Arrowhead' });
+      expect(audit.record.mock.calls[0][0]).toMatchObject({
+        tool,
+        outcome: 'ok',
+        agentId: 'agent_1',
+        agentName: 'Arrowhead',
+      });
+    });
+
+    it('get_reply names the conversation agent', async () => {
+      const client = fakeClient({
+        routes: {
+          'GET /api/agents/chat/status/c1': { active: true, status: 'running' },
+          'GET /api/convos/c1': { conversationId: 'c1', agent_id: 'agent_1' },
+          'GET /api/agents/agent_1': FULL,
+        },
+      });
+      const { build, audit } = setup(client);
+      await callTool(await build(), 'get_reply', { conversation_id: 'c1' });
+      expect(audit.record.mock.calls[0][0]).toMatchObject({
+        agentId: 'agent_1',
+        agentName: 'Arrowhead',
+      });
+    });
+
+    it('an unresolved agent-looking ref is audited as a name, never as an id', async () => {
+      const { build, audit } = setup(fakeClient());
+      await callTool(await build(), 'get_agent', { agent: 'agent_nope' });
+      expect(audit.record.mock.calls[0][0]).toMatchObject({
+        outcome: 'error',
+        agentId: null,
+        agentName: 'agent_nope',
+      });
+    });
+  });
+
   it('falls back to the User-Agent alone when the key lookup fails', async () => {
     db.getAgentApiKeyById.mockRejectedValue(new Error('mongo down'));
     const { build, audit } = setup(fakeClient({ routes: { LIST: [] } }));
@@ -392,7 +465,11 @@ describe('POST /mcp', () => {
       base64: 'A'.repeat(12 * 1024 * 1024),
     });
     expect(ok.status).toBe(200);
-    expect(JSON.parse(textOf(ok))).toEqual({ file_id: 'f1', filename: 'big.pdf' });
+    expect(JSON.parse(textOf(ok))).toEqual({
+      agent: ARROWHEAD,
+      file_id: 'f1',
+      filename: 'big.pdf',
+    });
 
     const tooBig = await callTool(app, 'add_agent_file', {
       agent: 'agent_1',

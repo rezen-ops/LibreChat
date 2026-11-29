@@ -63,7 +63,7 @@ const TOOLS = [
     description: "Lists an agent's knowledge files: file id, name and size. Changes nothing.",
     inputSchema: { agent },
     agentRef: byAgent,
-    handler: async (args, { client }) => ({ files: await listAgentFiles(client, args.agent) }),
+    handler: async (args, { client }) => listAgentFiles(client, args.agent),
   },
   {
     name: 'list_skills',

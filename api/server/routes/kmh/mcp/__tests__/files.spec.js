@@ -55,10 +55,13 @@ const codeOf = async (p) =>
 describe('listAgentFiles', () => {
   it('returns id, name and size only', async () => {
     const out = await listAgentFiles(fakeClient(), 'agent_abc');
-    expect(out).toEqual([
-      { file_id: 'f1', filename: 'a.txt', bytes: 5 },
-      { file_id: 'f2', filename: 'b.pdf', bytes: 9 },
-    ]);
+    expect(out).toEqual({
+      agent: { id: 'agent_abc', name: 'Helper' },
+      files: [
+        { file_id: 'f1', filename: 'a.txt', bytes: 5 },
+        { file_id: 'f2', filename: 'b.pdf', bytes: 9 },
+      ],
+    });
   });
 });
 
@@ -71,7 +74,7 @@ describe('listAgentFiles: knowledge only', () => {
       },
     });
     const out = await listAgentFiles(client, 'agent_abc');
-    expect(out.files ?? out).toEqual([{ file_id: 'f1', filename: 'a.txt', bytes: 5 }]);
+    expect(out.files).toEqual([{ file_id: 'f1', filename: 'a.txt', bytes: 5 }]);
   });
 });
 
@@ -94,7 +97,11 @@ describe('addAgentFile', () => {
     expect(file.name).toBe('hello%20world.txt');
     expect(file.type).toBe('text/plain');
     expect(await file.text()).toBe('hello');
-    expect(out).toEqual({ file_id: fd.get('file_id'), filename: 'hello.txt' });
+    expect(out).toEqual({
+      agent: { id: 'agent_abc', name: 'Helper' },
+      file_id: fd.get('file_id'),
+      filename: 'hello.txt',
+    });
   });
 
   it('accepts valid base64', async () => {
@@ -200,7 +207,7 @@ describe('removeAgentFile', () => {
   it('removes by filename using the listed filepath', async () => {
     const client = fakeClient();
     const out = await removeAgentFile(client, 'agent_abc', 'b.pdf');
-    expect(out).toEqual({ removed: 'f2' });
+    expect(out).toEqual({ agent: { id: 'agent_abc', name: 'Helper' }, removed: 'f2' });
     const del = client.calls.find((c) => c.method === 'DELETE');
     expect(del.opts.body).toEqual({
       files: [{ file_id: 'f2', filepath: '/uploads/u/b.pdf' }],
@@ -211,7 +218,7 @@ describe('removeAgentFile', () => {
 
   it('removes by file id', async () => {
     const out = await removeAgentFile(fakeClient(), 'agent_abc', 'f1');
-    expect(out).toEqual({ removed: 'f1' });
+    expect(out).toMatchObject({ removed: 'f1' });
   });
 
   it('throws file_not_found for an unknown name', async () => {

@@ -414,7 +414,7 @@ describe('updateAgent', () => {
       add_mcp_servers: ['klaviyo-arrowhead'],
     });
     expect(c.calls.some((k) => k.startsWith('PATCH'))).toBe(false);
-    expect(res).toEqual({ changes: {}, dropped: [] });
+    expect(res).toEqual({ agent: { id: 'agent_1', name: 'Arrowhead' }, changes: {}, dropped: [] });
   });
 
   it('reports an unknown server as dropped and a rejected one from the read-back', async () => {
@@ -509,7 +509,10 @@ describe('shareAgent', () => {
 
   it('un-sharing removes USER and keeps ADMIN', async () => {
     const client = c();
-    expect(await shareAgent(client, 'agent_1', false)).toEqual({ shared: false });
+    expect(await shareAgent(client, 'agent_1', false)).toEqual({
+      agent: { id: 'agent_1', name: null },
+      shared: false,
+    });
     expect(client.sent['PUT /api/permissions/agent/mongo1']).toEqual({
       updated: [{ type: 'role', id: 'ADMIN', accessRoleId: 'agent_viewer' }],
       removed: [{ type: 'role', id: 'USER' }],

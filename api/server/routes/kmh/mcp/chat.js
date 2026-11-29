@@ -239,7 +239,7 @@ async function followStream(client, path, conversationId, { waitMs, decidedActio
         return withUsage({ status: 'running', conversation_id: conversationId });
       }
       if (step.done) {
-        return withUsage(await getReply(client, { conversation_id: conversationId }));
+        return withUsage(await snapshot(client, { conversation_id: conversationId }));
       }
       const { event, data } = step.value;
       if (event === 'error') {
@@ -280,11 +280,8 @@ function busyError(conversationId, status) {
   );
 }
 
-/** The agent that answers: on a continued conversation it is the conversation's own. */
-async function answeringAgent(client, agentId, resolved) {
-  if (!agentId || agentId === resolved.id) {
-    return { id: resolved.id, name: resolved.name ?? null };
-  }
+/** { id, name } for an agent id; the name is null when the caller can't read it. */
+async function agentById(client, agentId) {
   try {
     const agent = await resolveAgent(client, agentId);
     return { id: agent.id, name: agent.name ?? null };
@@ -294,6 +291,19 @@ async function answeringAgent(client, agentId, resolved) {
     }
     throw err;
   }
+}
+
+/** The agent that answers: on a continued conversation it is the conversation's own. */
+async function answeringAgent(client, agentId, resolved) {
+  if (!agentId || agentId === resolved.id) {
+    return { id: resolved.id, name: resolved.name ?? null };
+  }
+  return agentById(client, agentId);
+}
+
+/** Adds the conversation's agent to a result when it is known. */
+async function withAgent(client, agentId, result) {
+  return agentId ? { ...result, agent: await agentById(client, agentId) } : result;
 }
 
 /**
@@ -345,7 +355,7 @@ async function askAgent(client, { agent, message, conversation_id } = {}, opts =
 }
 
 /** A snapshot of where a conversation's latest run stands. */
-async function getReply(client, { conversation_id } = {}) {
+async function snapshot(client, { conversation_id } = {}) {
   const status = await readStatus(client, conversation_id);
   if (status?.active) {
     if (status.status === 'requires_action' && status.pendingAction) {
@@ -365,6 +375,12 @@ async function getReply(client, { conversation_id } = {}) {
     };
   }
   return replyResult(conversation_id, messages);
+}
+
+/** The get_reply tool: the snapshot, naming the conversation's agent when known. */
+async function getReply(client, args = {}) {
+  const result = await snapshot(client, args);
+  return withAgent(client, await conversationAgentId(client, args.conversation_id), result);
 }
 
 /**
@@ -408,12 +424,13 @@ async function approveAction(client, { conversation_id, action_id, decision } = 
     }
     throw err;
   }
-  return followStream(
+  const result = await followStream(
     client,
     `/api/agents/chat/stream/${enc(conversation_id)}?resume=true&generationProtocolVersion=2`,
     conversation_id,
     { waitMs, decidedActionId: action_id },
   );
+  return withAgent(client, agentId, result);
 }
 
 module.exports = { askAgent, getReply, approveAction, APPROVAL_INSTRUCTION };

@@ -493,6 +493,21 @@ describe('getReply', () => {
     expect(result.error).toMatch(/error/);
   });
 
+  it("names the conversation's agent when it is known", async () => {
+    const c = fakeClient({
+      routes: {
+        ...agentRoute,
+        'GET /api/agents/chat/status/c1': { active: true, status: 'running' },
+        'GET /api/convos/c1': { conversationId: 'c1', agent_id: 'agent_1' },
+      },
+    });
+    await expect(getReply(c, { conversation_id: 'c1' })).resolves.toEqual({
+      status: 'running',
+      conversation_id: 'c1',
+      agent: { id: 'agent_1', name: 'Arrowhead' },
+    });
+  });
+
   it('refuses an unknown conversation', async () => {
     const c = fakeClient({
       routes: { 'GET /api/agents/chat/status/c1': { active: false }, 'GET /api/messages/c1': [] },
@@ -553,6 +568,7 @@ describe('approveAction', () => {
       conversation_id: 'c1',
       reply: 'OK, not filed.',
       usage: { inputTokens: 3, outputTokens: 2 },
+      agent: { id: 'agent_1', name: null },
     });
   });
 
@@ -585,6 +601,7 @@ describe('approveAction', () => {
   it('replays pending events carried in the sync frame', async () => {
     const c = fakeClient({
       routes: {
+        ...agentRoute,
         'GET /api/agents/chat/status/c1': paused(stratosAction()),
         'GET /api/convos/c1': { conversationId: 'c1', agent_id: 'agent_1' },
         [RESUME]: { status: 'resuming' },
@@ -613,6 +630,7 @@ describe('approveAction', () => {
       conversation_id: 'c1',
       reply: 'Filed.',
       usage: { inputTokens: 2, outputTokens: 1 },
+      agent: { id: 'agent_1', name: 'Arrowhead' },
     });
   });
 

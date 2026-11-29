@@ -39,19 +39,16 @@ function errorText(err) {
   return 'internal_error: The MCP hit an unexpected error. Try again, or tell an admin.';
 }
 
-/** Agent id/name for the audit row: from the result when it names one, else from the ref. */
+/**
+ * Agent id/name for the audit row, from the agent the call resolved. Only
+ * when nothing resolved is the caller's raw ref kept, and only as a name.
+ */
 function agentOf(tool, args, result) {
   const named = result?.agent ?? result?.deleted ?? (tool.name === 'get_agent' ? result : null);
   if (named?.id) {
     return { agentId: named.id, agentName: named.name ?? null };
   }
-  const ref = tool.agentRef?.(args);
-  if (!ref) {
-    return { agentId: null, agentName: null };
-  }
-  return /^agent_/.test(ref)
-    ? { agentId: ref, agentName: null }
-    : { agentId: null, agentName: ref };
+  return { agentId: null, agentName: tool.agentRef?.(args) ?? null };
 }
 
 /** Sizes and ids only: never message, reply or file text. */
@@ -146,7 +143,12 @@ function buildServer({ roles, audit, ctx, label }) {
             logger.error(`[kmh-mcp] ${tool.name} failed`, err);
           }
           const text = errorText(err);
-          await record({ ...agentOf(tool, args), ...details(args), outcome: 'error', error: text });
+          await record({
+            ...agentOf(tool, args, err.agent ? { agent: err.agent } : undefined),
+            ...details(args),
+            outcome: 'error',
+            error: text,
+          });
           return textResult(text, true);
         }
 
