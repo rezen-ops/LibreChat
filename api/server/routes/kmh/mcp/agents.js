@@ -111,18 +111,31 @@ async function listMcpServers(client) {
   }));
 }
 
-/** Team sharing is a USER-role principal on the agent's ACL. */
-async function isShared(client, mongoId) {
+/**
+ * Role name -> access role held on the agent's ACL, or null when the caller
+ * can't read it (that needs SHARE, which a non-owner editor may lack).
+ */
+async function roleGrants(client, mongoId) {
   try {
     const res = await client.json('GET', `/api/permissions/agent/${mongoId}`);
     const principals = res?.principals ?? res?.permissions ?? [];
-    return principals.some((p) => p.type === 'role' && String(p.id ?? p.principalId) === 'USER');
+    return new Map(
+      principals
+        .filter((p) => p.type === 'role')
+        .map((p) => [String(p.id ?? p.principalId), p.accessRoleId]),
+    );
   } catch (err) {
     if (err instanceof LibreError && (err.status === 403 || err.status === 404)) {
-      return false;
+      return null;
     }
     throw err;
   }
+}
+
+/** Team sharing is a USER-role principal on the agent's ACL; null means unknown. */
+async function isShared(client, mongoId) {
+  const grants = await roleGrants(client, mongoId);
+  return grants ? grants.has(TEAM_ROLE) : null;
 }
 
 async function getAgent(client, ref) {
@@ -281,20 +294,31 @@ async function mongoIdOf(client, agent) {
   return id;
 }
 
+/**
+ * Grant viewer only to roles that hold nothing on the agent yet, so an
+ * existing editor grant is never downgraded. Unreadable grants: send it all.
+ */
 async function shareAgent(client, ref, shared) {
   const agent = typeof ref === 'object' ? ref : await resolveAgent(client, ref);
-  const roles = await client.json('GET', '/api/permissions/agent/roles');
-  const list = Array.isArray(roles) ? roles : (roles?.roles ?? roles?.data ?? []);
-  const viewer = list.find((r) => String(r.accessRoleId ?? r.id ?? '').endsWith('viewer'));
-  if (!viewer) {
-    throw new ToolError('share_unavailable', 'Libre has no viewer access role for agents.');
+  const mongoId = await mongoIdOf(client, agent);
+  const held = await roleGrants(client, mongoId);
+  const needsGrant = (role) => !held?.has(role);
+  const grantTo = (shared ? [TEAM_ROLE, ADMIN_ROLE] : [ADMIN_ROLE]).filter(needsGrant);
+  const revoke = !shared && (held === null || held.has(TEAM_ROLE));
+  if (grantTo.length > 0 || revoke) {
+    const roles = await client.json('GET', '/api/permissions/agent/roles');
+    const list = Array.isArray(roles) ? roles : (roles?.roles ?? roles?.data ?? []);
+    const viewer = list.find((r) => String(r.accessRoleId ?? r.id ?? '').endsWith('viewer'));
+    if (!viewer) {
+      throw new ToolError('share_unavailable', 'Libre has no viewer access role for agents.');
+    }
+    const accessRoleId = viewer.accessRoleId ?? viewer.id;
+    const body = {
+      updated: grantTo.map((id) => ({ type: 'role', id, accessRoleId })),
+      removed: revoke ? [{ type: 'role', id: TEAM_ROLE }] : [],
+    };
+    await client.json('PUT', `/api/permissions/agent/${mongoId}`, { body });
   }
-  const accessRoleId = viewer.accessRoleId ?? viewer.id;
-  const grant = (id) => ({ type: 'role', id, accessRoleId });
-  const body = shared
-    ? { updated: [grant(TEAM_ROLE), grant(ADMIN_ROLE)], removed: [] }
-    : { updated: [grant(ADMIN_ROLE)], removed: [{ type: 'role', id: TEAM_ROLE }] };
-  await client.json('PUT', `/api/permissions/agent/${await mongoIdOf(client, agent)}`, { body });
   return { shared };
 }
 
@@ -508,6 +532,7 @@ async function updateAgent(client, ref, input = {}) {
   let shareError;
   if (input.shared !== undefined) {
     try {
+      // Unknown (null) always tries, so Libre's own refusal surfaces as share_error.
       const was = await isShared(client, await mongoIdOf(client, cur));
       if (was !== input.shared) {
         await shareAgent(client, cur, input.shared);

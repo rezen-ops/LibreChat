@@ -164,6 +164,12 @@ describe('getAgent', () => {
     expect((await getAgent(fakeClient(r), 'agent_1')).shared).toBe(false);
   });
 
+  it('reports shared null (unknown) when the caller cannot read the sharing (403)', async () => {
+    const r = base();
+    r['GET /api/permissions/agent/mongo1'] = new LibreError('Forbidden', { status: 403 });
+    expect((await getAgent(fakeClient(r), 'agent_1')).shared).toBeNull();
+  });
+
   it('falls back to the capabilities summary with limited:true on 403', async () => {
     const r = base();
     r['GET /api/agents/agent_1/expanded'] = new LibreError('forbidden', { status: 403 });

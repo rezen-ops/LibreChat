@@ -57,9 +57,21 @@ describe('createAgent', () => {
     skills: ['sk1'],
     ...over,
   });
-  const routes = (over = {}) => ({
-    ...baseRoutes,
-    ...shareRoutes,
+  const routes = (over = {}) => {
+    // A new agent holds no role grants until the share PUT lands.
+    let principals = [];
+    return {
+      ...baseRoutes,
+      ...shareRoutes,
+      'GET /api/permissions/agent/mongoNew': () => ({ principals }),
+      'PUT /api/permissions/agent/mongoNew': ({ body }) => {
+        principals = body.updated;
+        return {};
+      },
+      ...ownRoutes(over),
+    };
+  };
+  const ownRoutes = (over) => ({
     'POST /api/agents': { id: 'agent_new', _id: 'mongoNew' },
     'GET /api/agents/agent_new': newAgent(),
     'GET /api/agents/agent_new/expanded': newAgent(),
@@ -310,10 +322,13 @@ describe('createAgent', () => {
 
   it('honours shared:false', async () => {
     const c = fakeClient(routes(), { '/api/skills': skills });
-    await createAgent(c, { name: 'Arrowhead', shared: false });
-    expect(c.sent['PUT /api/permissions/agent/mongoNew'].removed).toEqual([
-      { type: 'role', id: 'USER' },
-    ]);
+    const res = await createAgent(c, { name: 'Arrowhead', shared: false });
+    // Nothing to revoke on a new agent: only ADMIN gets its viewer grant.
+    expect(c.sent['PUT /api/permissions/agent/mongoNew']).toEqual({
+      updated: [{ type: 'role', id: 'ADMIN', accessRoleId: 'agent_viewer' }],
+      removed: [],
+    });
+    expect(res.agent.shared).toBe(false);
   });
 });
 
@@ -432,6 +447,41 @@ describe('updateAgent', () => {
     expect(res.changes.shared).toBeUndefined();
   });
 
+  describe('when the caller cannot read the sharing (an editor without SHARE)', () => {
+    const unreadable = (putResult) => {
+      const c = setup();
+      const base = c.json.getMockImplementation();
+      c.json.mockImplementation(async (m, p, o) => {
+        if (m === 'GET' && p === '/api/permissions/agent/mongo1') {
+          c.calls.push(`${m} ${p}`);
+          throw new LibreError('Forbidden', { status: 403 });
+        }
+        if (m === 'PUT' && putResult instanceof Error) {
+          c.calls.push(`${m} ${p}`);
+          throw putResult;
+        }
+        return base(m, p, o);
+      });
+      return c;
+    };
+
+    it('still sends the share PUT and reports before as unknown', async () => {
+      const c = unreadable();
+      const res = await updateAgent(c, 'agent_1', { shared: true });
+      expect(c.calls).toContain('PUT /api/permissions/agent/mongo1');
+      expect(res.changes.shared).toEqual({ before: null, after: true });
+      expect(res.share_error).toBeUndefined();
+    });
+
+    it("surfaces Libre's 403 on the PUT as share_error, never a silent no-op", async () => {
+      const c = unreadable(new LibreError('Forbidden', { status: 403 }));
+      const res = await updateAgent(c, 'agent_1', { shared: false });
+      expect(c.calls).toContain('PUT /api/permissions/agent/mongo1');
+      expect(res.share_error).toBe('Forbidden');
+      expect(res.changes.shared).toBeUndefined();
+    });
+  });
+
   it('reports unknown names in remove lists as dropped', async () => {
     const c = setup();
     const res = await updateAgent(c, 'agent_1', {
@@ -475,6 +525,43 @@ describe('shareAgent', () => {
         { type: 'role', id: 'ADMIN', accessRoleId: 'agent_viewer' },
       ],
       removed: [],
+    });
+  });
+});
+
+describe('shareAgent keeps existing grants', () => {
+  const c = (principals) =>
+    fakeClient({
+      ...shareRoutes,
+      'GET /api/agents/agent_1': { id: 'agent_1', _id: 'mongo1', name: 'Arrowhead' },
+      'GET /api/permissions/agent/mongo1': { principals },
+      'PUT /api/permissions/agent/mongo1': {},
+    });
+  const role = (id, accessRoleId) => ({ type: 'role', id, accessRoleId });
+
+  it('sharing does not downgrade a USER editor grant to viewer', async () => {
+    const client = c([role('USER', 'agent_editor'), role('ADMIN', 'agent_viewer')]);
+    const res = await shareAgent(client, 'agent_1', true);
+    expect(res.shared).toBe(true);
+    expect(client.calls.some((k) => k.startsWith('PUT'))).toBe(false);
+  });
+
+  it('sharing grants only the roles that hold nothing yet', async () => {
+    const client = c([role('USER', 'agent_editor')]);
+    await shareAgent(client, 'agent_1', true);
+    expect(client.sent['PUT /api/permissions/agent/mongo1']).toEqual({
+      updated: [role('ADMIN', 'agent_viewer')],
+      removed: [],
+    });
+  });
+
+  it('un-sharing keeps an ADMIN editor grant', async () => {
+    const client = c([role('USER', 'agent_viewer'), role('ADMIN', 'agent_editor')]);
+    const res = await shareAgent(client, 'agent_1', false);
+    expect(res.shared).toBe(false);
+    expect(client.sent['PUT /api/permissions/agent/mongo1']).toEqual({
+      updated: [],
+      removed: [{ type: 'role', id: 'USER' }],
     });
   });
 });
