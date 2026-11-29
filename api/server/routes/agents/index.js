@@ -121,6 +121,7 @@ const router = express.Router();
  * NOTE: Must be mounted BEFORE /v1 to avoid being caught by the less specific route
  * @see https://openresponses.org/specification
  */
+router.use(require('~/server/routes/kmh/blockRemoteChat'));
 router.use('/v1/responses', responses);
 
 /**
