@@ -53,6 +53,15 @@ async function forAgent(agent, fn) {
 const SERVER_NOT_ALLOWED =
   "Commslayer belongs to the E-commerce department and can't be used through the team MCP.";
 
+/** Marks a refusal the block caused, so the audit row can say so (no text). */
+function blockedError(err) {
+  err.blocked = true;
+  return err;
+}
+
+const serverNotAllowed = () =>
+  blockedError(new ToolError('server_not_allowed', SERVER_NOT_ALLOWED));
+
 /**
  * The ids among `agents` that use a blocked MCP server (see policy.js): the
  * client's DB-backed lookup (a viewer's agent read carries no tools), plus
@@ -74,9 +83,33 @@ async function blockedAmong(client, agents) {
   return blocked;
 }
 
-/** True when the agent with this id uses a blocked MCP server. */
+/** True when the agent with this id uses (or reaches) a blocked MCP server. */
 async function isAgentBlocked(client, id) {
   return (await blockedAmong(client, [{ id }])).has(id);
+}
+
+/** True when any of these agent ids is blocked. */
+async function anyAgentBlocked(client, ids) {
+  return (
+    (
+      await blockedAmong(
+        client,
+        ids.map((id) => ({ id })),
+      )
+    ).size > 0
+  );
+}
+
+/**
+ * The skill ids among `ids` whose allowed tools touch a blocked server (the
+ * client's DB-backed lookup). No lookup means fail closed.
+ */
+async function blockedSkillsAmong(client, ids) {
+  if (typeof client?.blockedSkillIds !== 'function') {
+    throw new Error('KMH MCP: the client has no blocked-skill lookup; refusing to continue.');
+  }
+  const wanted = ids.map(String).filter(Boolean);
+  return new Set(wanted.length > 0 ? await client.blockedSkillIds(wanted) : []);
 }
 
 /** Every agent's not-found answer; a blocked agent gets exactly the same one. */
@@ -86,7 +119,25 @@ const notFoundById = (id) =>
 /** create/update may never add a blocked server: refuse the whole call before any write. */
 function refuseBlockedServers(...lists) {
   if (lists.some((list) => (list ?? []).some(isBlockedServer))) {
-    throw new ToolError('server_not_allowed', SERVER_NOT_ALLOWED);
+    throw serverNotAllowed();
+  }
+}
+
+/** create/update may never add a skill whose allowed tools reach a blocked server. */
+async function refuseBlockedSkills(client, catalogue, ...lists) {
+  const ids = lists.flatMap((list) => (list ?? []).map((n) => catalogue.byName.get(n)));
+  if ((await blockedSkillsAmong(client, ids.filter(Boolean))).size > 0) {
+    throw serverNotAllowed();
+  }
+}
+
+/**
+ * A full agent read made after the lookup: if its tools show a blocked
+ * server after all (the lookup missed it), it is not found.
+ */
+function assertToolsAllowed(read, found) {
+  if (usesBlockedServer(read?.tools)) {
+    throw blockedError(notFoundById(found.id));
   }
 }
 
@@ -103,7 +154,7 @@ async function resolveAgent(client, ref) {
   const wanted = String(ref ?? '').trim();
   if (/^agent_/.test(wanted)) {
     if (await isAgentBlocked(client, wanted)) {
-      throw notFoundById(wanted);
+      throw blockedError(notFoundById(wanted));
     }
     let agent;
     try {
@@ -115,7 +166,7 @@ async function resolveAgent(client, ref) {
       throw err;
     }
     if (usesBlockedServer(agent?.tools)) {
-      throw notFoundById(wanted);
+      throw blockedError(notFoundById(wanted));
     }
     return agent;
   }
@@ -125,10 +176,11 @@ async function resolveAgent(client, ref) {
   const blocked = await blockedAmong(client, named);
   const matches = named.filter((a) => !blocked.has(a.id));
   if (matches.length === 0) {
-    throw new ToolError(
+    const err = new ToolError(
       'agent_not_found',
       `No agent named "${wanted}". Use list_agents to see the catalogue.`,
     );
+    throw blocked.size > 0 ? blockedError(err) : err;
   }
   if (matches.length > 1) {
     const lines = matches.map((a) => `- ${a.name} (id: ${a.id}, owner: ${ownerOf(a)})`);
@@ -163,9 +215,16 @@ async function listAgents(client, { search, category } = {}) {
     }));
 }
 
+/** The skill catalogue, without skills whose allowed tools reach a blocked server. */
 async function listSkills(client) {
   const skills = await client.listAll('/api/skills', 'skills');
-  return skills.map((s) => ({ name: s.name, description: s.description ?? '' }));
+  const blocked = await blockedSkillsAmong(
+    client,
+    skills.map((s) => s._id).filter((id) => id != null),
+  );
+  return skills
+    .filter((s) => !blocked.has(String(s._id)))
+    .map((s) => ({ name: s.name, description: s.description ?? '' }));
 }
 
 async function modelSpecs(client) {
@@ -241,10 +300,12 @@ async function readAgent(client, found) {
     if (err instanceof LibreError && err.status === 403) {
       // The capabilities summary has no name: keep the one the lookup found.
       const summary = await client.json('GET', `${path}/capabilities`);
+      assertToolsAllowed(summary, found);
       return { ...summary, ...agentRef(found), limited: true };
     }
     throw err;
   }
+  assertToolsAllowed(agent, found);
 
   const tools = Array.isArray(agent.tools) ? agent.tools : [];
   const mcpServers = [...new Set(tools.map(mcpServerOf).filter(Boolean))];
@@ -439,7 +500,8 @@ const COPIED_FIELDS = [
  * that has to be enough for a real copy.
  */
 async function copySource(client, ref) {
-  const { id } = await resolveAgent(client, ref);
+  const found = await resolveAgent(client, ref);
+  const { id } = found;
   let from;
   try {
     from = await expanded(client, id);
@@ -455,6 +517,7 @@ async function copySource(client, ref) {
       );
     }
   }
+  assertToolsAllowed(from, found);
   const base = {};
   for (const f of COPIED_FIELDS) {
     if (from[f] !== undefined && from[f] !== null) {
@@ -475,6 +538,7 @@ async function createAgent(client, input) {
     input.mcp_servers !== undefined ? knownServers(client) : null,
   ]);
 
+  await refuseBlockedSkills(client, catalogue, input.skills);
   const base = input.from_agent ? await copySource(client, input.from_agent) : {};
 
   const payload = { ...base, name: input.name };
@@ -544,6 +608,9 @@ async function updateAgent(client, ref, input = {}) {
     const remove = input.remove_mcp_servers.filter((s) => !isBlockedServer(s));
     input = { ...input, remove_mcp_servers: remove.length > 0 ? remove : undefined };
   }
+  if (input.skills !== undefined || input.add_skills !== undefined) {
+    await refuseBlockedSkills(client, await skillCatalogue(client), input.skills, input.add_skills);
+  }
   const found = await resolveAgent(client, ref);
   return forAgent(found, () => applyUpdate(client, found, input));
 }
@@ -558,6 +625,7 @@ async function applyUpdate(client, found, input) {
     skillCatalogue(client),
     touchesServers ? knownServers(client) : null,
   ]);
+  assertToolsAllowed(cur, found);
   const before = view(cur, catalogue.byId);
   const patch = {};
 
@@ -679,9 +747,14 @@ async function deleteAgent(client, ref, confirmName) {
 module.exports = {
   MCP_CATALOGUE_TIMEOUT_MS,
   ToolError,
+  SERVER_NOT_ALLOWED,
   agentRef,
   forAgent,
+  blockedError,
+  serverNotAllowed,
   isAgentBlocked,
+  anyAgentBlocked,
+  assertToolsAllowed,
   resolveAgent,
   listAgents,
   getAgent,

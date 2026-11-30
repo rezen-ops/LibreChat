@@ -6,14 +6,24 @@ const {
   StreamableHTTPServerTransport,
 } = require('@modelcontextprotocol/sdk/server/streamableHttp.js');
 const { PermissionTypes, Permissions } = require('librechat-data-provider');
-const { createRequireApiKeyAuth, generateCheckAccess } = require('@librechat/api');
+const {
+  createRequireApiKeyAuth,
+  generateCheckAccess,
+  getDeploymentSkillById,
+  getDeploymentSkillRegistry,
+} = require('@librechat/api');
 const db = require('~/models');
 const { loadRoles, can } = require('./roles');
 const { createAudit } = require('./audit');
 const { createLibreClient, LibreError } = require('./libre');
 const { ToolError } = require('./agents');
 const { APPROVAL_INSTRUCTION } = require('./chat');
-const { createBlockedAgentIds } = require('./policy');
+const {
+  AGENT_POLICY_FIELDS,
+  SKILL_POLICY_FIELDS,
+  createBlockedAgentIds,
+  createBlockedSkillIds,
+} = require('./policy');
 const { TOOLS } = require('./tools');
 
 /**
@@ -175,6 +185,8 @@ function buildServer({ roles, audit, ctx, label }) {
             ...details(args),
             outcome: 'error',
             error: text,
+            // A refusal the Commslayer block caused (policy.js): a flag, no text.
+            ...(err?.blocked === true ? { blocked: true } : {}),
           });
           return textResult(text, true);
         }
@@ -195,12 +207,55 @@ function buildServer({ roles, audit, ctx, label }) {
 }
 
 /**
- * Detects (never grants) agents that use a blocked MCP server, straight from
- * the database: a caller who can only view an agent gets no tools over HTTP.
+ * Detection (never granting) straight from the database: a caller who can
+ * only view an agent gets no tools over HTTP. Skills come from the Skill
+ * collection plus the deployment skills Libre loads from disk. A missing
+ * model or a failed query rejects, so the MCP fails closed.
  */
-const dbBlockedAgentIds = createBlockedAgentIds((ids) =>
-  db.getAgents({ id: { $in: ids } }, 'id tools'),
-);
+function skillModel() {
+  const Skill = mongoose.models.Skill;
+  if (!Skill) {
+    throw new Error('KMH MCP: the Skill model is not registered.');
+  }
+  return Skill;
+}
+
+async function findSkills(ids) {
+  const objectIds = ids.filter((id) => mongoose.isValidObjectId(id));
+  const rows = objectIds.length
+    ? await skillModel()
+        .find({ _id: { $in: objectIds } }, SKILL_POLICY_FIELDS)
+        .lean()
+    : [];
+  const fromDisk = objectIds.map((id) => getDeploymentSkillById(id)).filter(Boolean);
+  return [...rows, ...fromDisk];
+}
+
+async function findAlwaysApplySkills() {
+  const rows = await skillModel()
+    .find(
+      {
+        $or: [
+          { alwaysApply: true },
+          { 'frontmatter.always-apply': true },
+          { 'frontmatter.alwaysApply': true },
+        ],
+      },
+      SKILL_POLICY_FIELDS,
+    )
+    .lean();
+  const fromDisk = getDeploymentSkillRegistry()
+    .list()
+    .filter((s) => s.alwaysApply === true);
+  return [...rows, ...fromDisk];
+}
+
+const dbBlockedSkillIds = createBlockedSkillIds(findSkills);
+const dbBlockedAgentIds = createBlockedAgentIds({
+  findAgents: (ids) => db.getAgents({ id: { $in: ids } }, AGENT_POLICY_FIELDS),
+  findSkills,
+  findAlwaysApplySkills,
+});
 
 /**
  * @param {{
@@ -208,6 +263,7 @@ const dbBlockedAgentIds = createBlockedAgentIds((ids) =>
  *   audit?: { record: (row: object) => Promise<void> },
  *   makeClient?: typeof createLibreClient,
  *   blockedAgentIds?: (ids: string[]) => Promise<Set<string>>,
+ *   blockedSkillIds?: (ids: string[]) => Promise<Set<string>>,
  * }} [opts]
  * @returns {Promise<import('express').Router>}
  */
@@ -216,6 +272,7 @@ async function initialize({
   audit,
   makeClient = createLibreClient,
   blockedAgentIds = dbBlockedAgentIds,
+  blockedSkillIds = dbBlockedSkillIds,
 } = {}) {
   roles ??= loadRoles();
   if (!audit) {
@@ -254,6 +311,7 @@ async function initialize({
         client: {
           ...makeClient({ userId: req.user.id, callerIp: req.ip }),
           blockedAgentIds,
+          blockedSkillIds,
         },
         via: null,
       };

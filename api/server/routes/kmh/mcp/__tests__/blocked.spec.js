@@ -2,6 +2,7 @@ const { LibreError } = require('../libre');
 const {
   resolveAgent,
   listAgents,
+  listSkills,
   getAgent,
   listMcpServers,
   createAgent,
@@ -23,14 +24,26 @@ const START = 'POST /api/agents/chat/agents';
 const RESUME = 'POST /api/agents/chat/resume';
 const WRITES = /^(POST|PATCH|PUT|DELETE|FORM|STREAM) /;
 
-/** routes: "METHOD path" -> value | Error | fn; lists: path -> rows; blocked: agent ids. */
-function fakeClient({ routes = {}, lists = {}, streams = {}, blocked = [] } = {}) {
+/**
+ * routes: "METHOD path" -> value | Error | fn; lists: path -> rows;
+ * blocked: agent ids, blockedSkills: skill ids the (faked) DB lookups report.
+ */
+function fakeClient({
+  routes = {},
+  lists = {},
+  streams = {},
+  blocked = [],
+  blockedSkills = [],
+} = {}) {
   const calls = [];
   const lookup = jest.fn(async (ids) => new Set(ids.filter((id) => blocked.includes(id))));
   return {
     calls,
     lookup,
     blockedAgentIds: lookup,
+    blockedSkillIds: jest.fn(
+      async (ids) => new Set(ids.map(String).filter((id) => blockedSkills.includes(id))),
+    ),
     json: jest.fn(async (method, path, opts = {}) => {
       calls.push(`${method} ${path}`);
       const hit = routes[`${method} ${path}`];
@@ -339,5 +352,299 @@ describe('ask_agent re-checks right before the start POST', () => {
     expect(err.code).toBe('agent_not_found');
     expect(c.blockedAgentIds.mock.calls.length).toBeGreaterThanOrEqual(2);
     expect(writesOf(c)).toEqual([]);
+  });
+});
+
+/* ── security review follow-ups ───────────────────────────────────────── */
+
+const CS_TOOL = 'conversations_send_message_mcp_commslayer';
+const SKILLS = [
+  { _id: 'skill_cs', name: 'CS Desk', description: 'support desk' },
+  { _id: 'skill_ok', name: 'Writer', description: 'writes' },
+];
+const SERVER_TEXT =
+  "Commslayer belongs to the E-commerce department and can't be used through the team MCP.";
+
+function skillClient(extra = {}) {
+  return fakeClient({
+    blocked: ['agent_vn', 'agent_vn2'],
+    blockedSkills: ['skill_cs'],
+    lists: { '/api/agents': [VN, OK, VN_TWIN], '/api/skills': SKILLS },
+    routes: {
+      ...vnRoutes(),
+      'POST /api/agents': { id: 'agent_new' },
+      'PATCH /api/agents/agent_ok': {},
+      ...extra,
+    },
+  });
+}
+
+function vnRoutes() {
+  return {
+    'GET /api/agents/agent_vn': VN,
+    'GET /api/agents/agent_vn2': VN_TWIN,
+    'GET /api/agents/agent_ok': OK,
+    'GET /api/agents/agent_ok/expanded': { ...OK, tools: [] },
+    'GET /api/config': { modelSpecs: { list: SPECS } },
+    'GET /api/mcp/tools': { servers: { notion: { name: 'notion', title: 'Notion' } } },
+  };
+}
+
+describe('skills whose allowed tools touch Commslayer', () => {
+  it('list_skills leaves them out', async () => {
+    const c = skillClient();
+    expect(await listSkills(c)).toEqual([{ name: 'Writer', description: 'writes' }]);
+    expect(c.blockedSkillIds).toHaveBeenCalledWith(['skill_cs', 'skill_ok']);
+  });
+
+  it('list_skills fails closed without a skill lookup', async () => {
+    const c = skillClient();
+    delete c.blockedSkillIds;
+    await expect(listSkills(c)).rejects.toThrow(/blocked-skill lookup/);
+  });
+
+  it('create_agent refuses them in skills before any write', async () => {
+    const c = skillClient();
+    const err = await failure(createAgent(c, { name: 'Desk', skills: ['Writer', 'CS Desk'] }));
+    expect(err.code).toBe('server_not_allowed');
+    expect(err.message).toBe(SERVER_TEXT);
+    expect(writesOf(c)).toEqual([]);
+  });
+
+  it.each(['skills', 'add_skills'])(
+    'update_agent refuses them in %s before any write',
+    async (f) => {
+      const c = skillClient();
+      const err = await failure(updateAgent(c, 'agent_ok', { [f]: ['CS Desk'] }));
+      expect(err.code).toBe('server_not_allowed');
+      expect(err.message).toBe(SERVER_TEXT);
+      expect(writesOf(c)).toEqual([]);
+    },
+  );
+
+  it('update_agent: remove_skills naming one is harmless', async () => {
+    const c = skillClient({
+      'GET /api/agents/agent_ok/expanded': { ...OK, tools: [], skills: [], skills_enabled: false },
+    });
+    const out = await updateAgent(c, 'agent_ok', { remove_skills: ['CS Desk'] });
+    expect(out.changes).toEqual({});
+    expect(writesOf(c)).toEqual([]);
+  });
+
+  it('an allowed skill still attaches', async () => {
+    const c = skillClient({ 'GET /api/agents/agent_ok/expanded': { ...OK, tools: [] } });
+    await updateAgent(c, 'agent_ok', { add_skills: ['Writer'] });
+    expect(c.calls).toContain('PATCH /api/agents/agent_ok');
+  });
+});
+
+describe('conversation checks fail closed', () => {
+  const QUICK = { settleMs: 0, settleEveryMs: 1, waitMs: 100 };
+  const NOT_FOUND = 'No conversation c1 that you can access.';
+  const base = {
+    'GET /api/agents/chat/status/c1': { active: false },
+    'GET /api/messages/c1': [{ messageId: 'r1', isCreatedByUser: false, text: 'secret' }],
+    [START]: { conversationId: 'c1', streamId: 'c1' },
+    [RESUME]: {},
+  };
+  const lookups = [
+    ['a 404', new LibreError('nope', { status: 404 })],
+    ['a 502', new LibreError('upstream down', { status: 502 })],
+    ['no agent_id', { conversationId: 'c1' }],
+  ];
+  const tools = [
+    ['get_reply', (c) => getReply(c, { conversation_id: 'c1' }, QUICK)],
+    [
+      'approve_action',
+      (c) =>
+        approveAction(c, { conversation_id: 'c1', action_id: 'act_1', decision: 'approve' }, QUICK),
+    ],
+    [
+      'ask_agent',
+      (c) => askAgent(c, { agent: 'agent_ok', message: 'hi', conversation_id: 'c1' }, QUICK),
+    ],
+  ];
+
+  describe.each(lookups)('the conversation lookup gives %s', (_what, convo) => {
+    it.each(tools)('%s is conversation_not_found and never runs', async (_name, run) => {
+      const c = vnClient({ ...base, 'GET /api/convos/c1': convo });
+      const err = await failure(run(c));
+      expect(err.code).toBe('conversation_not_found');
+      expect(err.message).toBe(NOT_FOUND);
+      expect(writesOf(c)).toEqual([]);
+      expect(c.calls).not.toContain('GET /api/messages/c1');
+    });
+  });
+
+  describe.each([
+    ['model (agents endpoint)', { model: 'agent_vn', endpoint: 'agents' }],
+    ['agent_id', { agent_id: 'agent_vn' }],
+    ['metadata.agent_id', { metadata: { agent_id: 'agent_vn' } }],
+    ['a content part agentId', { content: [{ type: 'text', text: 'x', agentId: 'agent_vn' }] }],
+  ])('a message from a blocked agent (%s)', (_how, fields) => {
+    it.each(tools)('%s is conversation_not_found and never runs', async (_name, run) => {
+      const c = vnClient({
+        ...base,
+        'GET /api/convos/c1': { conversationId: 'c1', agent_id: 'agent_ok' },
+        'GET /api/messages/c1': [
+          { messageId: 'm1', isCreatedByUser: true, text: 'hi' },
+          { messageId: 'r1', isCreatedByUser: false, text: 'secret', ...fields },
+        ],
+      });
+      const err = await failure(run(c));
+      expect(err.code).toBe('conversation_not_found');
+      expect(err.message).toBe(NOT_FOUND);
+      expect(writesOf(c)).toEqual([]);
+    });
+  });
+});
+
+describe('a paused action on a blocked server is refused', () => {
+  const QUICK = { settleMs: 0, settleEveryMs: 1, waitMs: 1000 };
+  const action = {
+    actionId: 'act_1',
+    payload: {
+      type: 'tool_approval',
+      action_requests: [{ name: CS_TOOL, tool_call_id: 'tc_1', arguments: { body: 'hello' } }],
+      review_configs: [{ action_name: CS_TOOL, tool_call_id: 'tc_1' }],
+    },
+  };
+  const okConvo = {
+    'GET /api/convos/c1': { conversationId: 'c1', agent_id: 'agent_ok' },
+    'GET /api/messages/c1': [{ messageId: 'r1', isCreatedByUser: false, text: 'x' }],
+  };
+
+  it('ask_agent: server_not_allowed, and the action never reaches the caller', async () => {
+    const c = vnClient({ [START]: { conversationId: 'c1', streamId: 'c1' } });
+    c.stream.mockImplementation((path) => {
+      c.calls.push(`STREAM ${path}`);
+      return (async function* () {
+        yield { event: 'message', data: { event: 'on_pending_action', data: action } };
+      })();
+    });
+    const err = await failure(askAgent(c, { agent: 'agent_ok', message: 'hi' }, QUICK));
+    expect(err.code).toBe('server_not_allowed');
+    expect(err.message).toBe(SERVER_TEXT);
+    expect(err.blocked).toBe(true);
+  });
+
+  it('get_reply: server_not_allowed for a pending action on the server', async () => {
+    const c = vnClient({
+      ...okConvo,
+      'GET /api/agents/chat/status/c1': {
+        active: true,
+        status: 'requires_action',
+        pendingAction: action,
+      },
+    });
+    const err = await failure(getReply(c, { conversation_id: 'c1' }, QUICK));
+    expect(err.code).toBe('server_not_allowed');
+  });
+
+  it('approve_action: server_not_allowed and never resumes', async () => {
+    const c = vnClient({
+      ...okConvo,
+      'GET /api/agents/chat/status/c1': {
+        active: true,
+        status: 'requires_action',
+        pendingAction: action,
+      },
+      [RESUME]: {},
+    });
+    const err = await failure(
+      approveAction(c, { conversation_id: 'c1', action_id: 'act_1', decision: 'approve' }, QUICK),
+    );
+    expect(err.code).toBe('server_not_allowed');
+    expect(writesOf(c)).toEqual([]);
+  });
+
+  it('a declined decision is refused too (nothing is resumed for the server)', async () => {
+    const c = vnClient({
+      ...okConvo,
+      'GET /api/agents/chat/status/c1': {
+        active: true,
+        status: 'requires_action',
+        pendingAction: action,
+      },
+      [RESUME]: {},
+    });
+    const err = await failure(
+      approveAction(c, { conversation_id: 'c1', action_id: 'act_1', decision: 'decline' }, QUICK),
+    );
+    expect(err.code).toBe('server_not_allowed');
+    expect(writesOf(c)).toEqual([]);
+  });
+});
+
+describe('agent reads after the lookup re-check the tools', () => {
+  /** The DB lookup missed it, but the full read shows the server. */
+  const sneaky = { ...OK, tools: ['sys__all__sys_mcp_commslayer'] };
+
+  it('create_agent from_agent: agent_not_found, nothing created', async () => {
+    const c = vnClient({
+      'GET /api/agents/agent_ok/expanded': sneaky,
+      'POST /api/agents': { id: 'agent_new' },
+    });
+    const err = await failure(createAgent(c, { name: 'Copy', from_agent: 'agent_ok' }));
+    expect(err.code).toBe('agent_not_found');
+    expect(err.blocked).toBe(true);
+    expect(writesOf(c)).toEqual([]);
+  });
+
+  it('create_agent from_agent via the plain read (viewer): agent_not_found', async () => {
+    const c = vnClient({
+      'GET /api/agents/agent_ok/expanded': new LibreError('Forbidden', { status: 403 }),
+      'GET /api/agents/agent_ok': (() => {
+        let n = 0;
+        // The lookup read has no tools; the copy read does.
+        return () => (++n === 1 ? OK : { ...sneaky, instructions: 'i', model: 'm', provider: 'p' });
+      })(),
+      'POST /api/agents': { id: 'agent_new' },
+    });
+    const err = await failure(createAgent(c, { name: 'Copy', from_agent: 'agent_ok' }));
+    expect(err.code).toBe('agent_not_found');
+    expect(writesOf(c)).toEqual([]);
+  });
+
+  it('update_agent: agent_not_found, no PATCH', async () => {
+    const c = vnClient({
+      'GET /api/agents/agent_ok/expanded': sneaky,
+      'PATCH /api/agents/agent_ok': {},
+    });
+    const err = await failure(updateAgent(c, 'agent_ok', { description: 'x' }));
+    expect(err.code).toBe('agent_not_found');
+    expect(writesOf(c)).toEqual([]);
+  });
+
+  it('get_agent: agent_not_found', async () => {
+    const c = vnClient({ 'GET /api/agents/agent_ok/expanded': sneaky });
+    const err = await failure(getAgent(c, 'agent_ok'));
+    expect(err.code).toBe('agent_not_found');
+  });
+
+  it('list_agent_files: agent_not_found', async () => {
+    const c = vnClient({
+      'GET /api/agents/agent_ok/expanded': sneaky,
+      'GET /api/files/agent/agent_ok': [{ file_id: 'f1', filename: 'a.txt' }],
+    });
+    const err = await failure(listAgentFiles(c, 'agent_ok'));
+    expect(err.code).toBe('agent_not_found');
+  });
+});
+
+describe('refusals caused by the block are marked blocked', () => {
+  it('a blocked agent', async () => {
+    const err = await failure(getAgent(vnClient(), 'agent_vn'));
+    expect(err.blocked).toBe(true);
+  });
+
+  it('a truly missing agent is not', async () => {
+    const err = await failure(getAgent(vnClient(), 'agent_none'));
+    expect(err.blocked).toBeUndefined();
+  });
+
+  it('a blocked server', async () => {
+    const err = await failure(createAgent(vnClient(), { name: 'D', mcp_servers: ['commslayer'] }));
+    expect(err.blocked).toBe(true);
   });
 });

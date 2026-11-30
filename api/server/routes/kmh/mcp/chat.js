@@ -1,6 +1,15 @@
 const { randomUUID } = require('crypto');
 const { LibreError } = require('./libre');
-const { ToolError, forAgent, isAgentBlocked, resolveAgent } = require('./agents');
+const {
+  ToolError,
+  forAgent,
+  blockedError,
+  serverNotAllowed,
+  isAgentBlocked,
+  anyAgentBlocked,
+  resolveAgent,
+} = require('./agents');
+const { usesBlockedServer } = require('./policy');
 
 /**
  * KMH: run agents through Libre's own UI chat routes as the caller, so every
@@ -107,8 +116,26 @@ function summarizeRequest({ name = 'unknown tool', arguments: rawArgs }) {
   return truncatedJson(`File ${count} to Stratos for brand "${brand}":\n${lines}`);
 }
 
-/** needs_approval for a tool approval; the out-of-scope question pause is an error. */
+/** True when a paused action would run a tool of a blocked MCP server. */
+function actionUsesBlockedServer(pendingAction) {
+  const payload = pendingAction?.payload;
+  const names = [
+    ...(Array.isArray(payload?.action_requests) ? payload.action_requests : []).map((r) => r?.name),
+    ...(Array.isArray(payload?.review_configs) ? payload.review_configs : []).map(
+      (r) => r?.action_name,
+    ),
+  ];
+  return usesBlockedServer(names);
+}
+
+/**
+ * needs_approval for a tool approval; the out-of-scope question pause is an
+ * error. A paused action on a blocked MCP server is refused outright.
+ */
 function approvalResult(conversationId, pendingAction) {
+  if (actionUsesBlockedServer(pendingAction)) {
+    throw serverNotAllowed();
+  }
   const payload = pendingAction?.payload;
   if (payload?.type !== 'tool_approval') {
     return { status: 'error', error: QUESTION_MESSAGE, conversation_id: conversationId };
@@ -206,39 +233,60 @@ async function replyFromMessages(client, conversationId) {
   return replyResult(conversationId, await readMessages(client, conversationId));
 }
 
-async function conversationAgentId(client, conversationId) {
-  try {
-    const convo = await client.json('GET', `/api/convos/${enc(conversationId)}`);
-    return convo?.agent_id;
-  } catch (err) {
-    if (err instanceof LibreError && err.status === 404) {
-      return undefined;
-    }
-    throw err;
-  }
+/** Agent ids a message names: its model on the agents endpoint, agent_id fields, content parts. */
+function messageAgentIds(message) {
+  const ids = [
+    message?.model,
+    message?.agent_id,
+    message?.metadata?.agent_id,
+    ...(Array.isArray(message?.content) ? message.content : []).flatMap((p) => [
+      p?.agentId,
+      p?.agent_id,
+    ]),
+  ];
+  return ids.filter((id) => typeof id === 'string' && id.startsWith('agent_'));
 }
 
 /**
- * The conversation's agent id, refusing a conversation whose agent uses a
- * blocked MCP server (policy.js) as if it did not exist. Every tool that
- * takes a conversation_id comes through here before reading or running it.
- * `tolerant`: a failed (non-404) conversation lookup yields undefined
- * instead of throwing, for get_reply, which never failed on it.
+ * Every tool that takes a conversation_id comes through here before reading
+ * or running it. The conversation must have a known agent (any failed or
+ * empty lookup is conversation_not_found: fail closed), and neither that
+ * agent nor any agent its messages came from may use a blocked MCP server
+ * (policy.js); a blocked one answers exactly like a missing conversation.
+ * @returns {Promise<{ agentId: string, messages: object[] }>}
  */
-async function assertConversationAllowed(client, conversationId, { tolerant = false } = {}) {
-  let agentId;
+async function assertConversationAllowed(client, conversationId) {
+  let convo;
   try {
-    agentId = await conversationAgentId(client, conversationId);
+    convo = await client.json('GET', `/api/convos/${enc(conversationId)}`);
   } catch (err) {
-    if (tolerant && err instanceof LibreError) {
-      return undefined;
+    if (err instanceof LibreError) {
+      throw conversationNotFound(conversationId);
     }
     throw err;
   }
-  if (agentId && (await isAgentBlocked(client, agentId))) {
+  const agentId = convo?.agent_id;
+  if (typeof agentId !== 'string' || !agentId) {
     throw conversationNotFound(conversationId);
   }
-  return agentId;
+  if (await isAgentBlocked(client, agentId)) {
+    throw blockedError(conversationNotFound(conversationId));
+  }
+  let messages;
+  try {
+    messages = await client.json('GET', `/api/messages/${enc(conversationId)}`);
+  } catch (err) {
+    if (err instanceof LibreError) {
+      throw conversationNotFound(conversationId);
+    }
+    throw err;
+  }
+  messages = Array.isArray(messages) ? messages : [];
+  const others = [...new Set(messages.flatMap(messageAgentIds))].filter((id) => id !== agentId);
+  if (others.length > 0 && (await anyAgentBlocked(client, others))) {
+    throw blockedError(conversationNotFound(conversationId));
+  }
+  return { agentId, messages };
 }
 
 /**
@@ -410,11 +458,15 @@ async function askAgent(client, { agent, message, conversation_id } = {}, opts =
   let agentId;
   if (conversation_id) {
     const status = await readStatus(client, conversation_id);
-    agentId = await assertConversationAllowed(client, conversation_id);
+    const allowed = await assertConversationAllowed(client, conversation_id);
+    agentId = allowed.agentId;
     if (status?.active) {
       throw busyError(conversation_id, status);
     }
-    const messages = await readMessages(client, conversation_id);
+    const { messages } = allowed;
+    if (messages.length === 0) {
+      throw conversationNotFound(conversation_id);
+    }
     const lastReply = [...messages].reverse().find((m) => !m.isCreatedByUser);
     parentMessageId = (lastReply ?? messages[messages.length - 1]).messageId;
   }
@@ -443,9 +495,11 @@ async function startRun(
   // Belt and braces: re-check the agent about to run right before starting it.
   const runs = agentId ?? resolved.id;
   if (await isAgentBlocked(client, runs)) {
-    throw conversation_id
-      ? conversationNotFound(conversation_id)
-      : new ToolError('agent_not_found', `No agent with id ${runs} that you can access.`);
+    throw blockedError(
+      conversation_id
+        ? conversationNotFound(conversation_id)
+        : new ToolError('agent_not_found', `No agent with id ${runs} that you can access.`),
+    );
   }
   const started = await client.json('POST', '/api/agents/chat/agents', {
     body: {
@@ -507,9 +561,7 @@ async function snapshot(client, { conversation_id } = {}, known) {
  * @param {{ settleMs?: number, settleEveryMs?: number }} [opts]
  */
 async function getReply(client, args = {}, opts = {}) {
-  const agentId = await assertConversationAllowed(client, args.conversation_id, {
-    tolerant: true,
-  });
+  const { agentId } = await assertConversationAllowed(client, args.conversation_id);
   const status = await settledStatus(client, args.conversation_id, opts);
   const result = await snapshot(client, args, status);
   return withAgent(client, agentId, result);
@@ -529,11 +581,15 @@ async function approveAction(client, { conversation_id, action_id, decision } = 
   if (decision !== 'approve' && decision !== 'decline') {
     throw new ToolError('invalid_decision', 'decision must be "approve" or "decline".');
   }
-  const agentId = await assertConversationAllowed(client, conversation_id);
+  const { agentId } = await assertConversationAllowed(client, conversation_id);
   const status = await settledStatus(client, conversation_id, opts);
   const action = status?.active ? status.pendingAction : null;
   if (!action || action.actionId !== action_id) {
     throw new ToolError('action_expired', EXPIRED_MESSAGE);
+  }
+  // Neither approve nor decline is ever sent for a blocked server's tool.
+  if (actionUsesBlockedServer(action)) {
+    throw serverNotAllowed();
   }
   if (action.payload?.type !== 'tool_approval') {
     return approvalResult(conversation_id, action);

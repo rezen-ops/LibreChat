@@ -15,12 +15,20 @@ const HANG = Symbol('hang');
  * Hand-written fake: routes maps "METHOD path" to a value, an Error or a
  * function of the request options; streams maps a path to scripted frames.
  */
-function fakeClient({ routes = {}, streams = {} } = {}) {
+function fakeClient({ routes: given = {}, streams = {} } = {}) {
+  // KMH: every conversation tool first checks the conversation's agent (and
+  // its messages' agents) against the Commslayer block; default to an allowed one.
+  const routes = {
+    'GET /api/convos/c1': { conversationId: 'c1', agent_id: 'agent_1' },
+    'GET /api/messages/c1': [],
+    ...given,
+  };
   const calls = [];
   const signals = [];
   return {
     // KMH: no agent uses a blocked MCP server here (blocked.spec.js covers that).
     blockedAgentIds: jest.fn(async () => new Set()),
+    blockedSkillIds: jest.fn(async () => new Set()),
     calls,
     signals,
     json: jest.fn(async (method, path, opts = {}) => {
@@ -551,6 +559,7 @@ describe('getReply', () => {
     await expect(getReply(c, { conversation_id: 'c1' }, QUICK)).resolves.toEqual({
       status: 'running',
       conversation_id: 'c1',
+      agent: { id: 'agent_1', name: null },
     });
   });
 
@@ -585,6 +594,7 @@ describe('getReply', () => {
       status: 'done',
       conversation_id: 'c1',
       reply: 'Done',
+      agent: { id: 'agent_1', name: null },
     });
   });
 
@@ -604,7 +614,11 @@ describe('getReply', () => {
       await jest.advanceTimersByTimeAsync(2900);
       expect(settled).toBe(false);
       await jest.advanceTimersByTimeAsync(200);
-      await expect(promise).resolves.toEqual({ status: 'running', conversation_id: 'c1' });
+      await expect(promise).resolves.toEqual({
+        status: 'running',
+        conversation_id: 'c1',
+        agent: { id: 'agent_1', name: null },
+      });
       expect(statusReads(c)).toBeGreaterThanOrEqual(6);
       expect(jest.getTimerCount()).toBe(0);
     });
@@ -619,6 +633,7 @@ describe('getReply', () => {
     await expect(getReply(c, { conversation_id: 'c1' }, QUICK)).resolves.toEqual({
       status: 'running',
       conversation_id: 'c1',
+      agent: { id: 'agent_1', name: null },
     });
   });
 
@@ -637,6 +652,7 @@ describe('getReply', () => {
       status: 'done',
       conversation_id: 'c1',
       reply: 'Plain text reply',
+      agent: { id: 'agent_1', name: null },
     });
   });
 
@@ -677,6 +693,7 @@ describe('getReply', () => {
       status: 'error',
       conversation_id: 'c1',
       error: 'temperature is not supported when thinking is enabled',
+      agent: { id: 'agent_1', name: null },
     });
   });
 
@@ -719,6 +736,7 @@ describe('getReply', () => {
       status: 'error',
       conversation_id: 'c1',
       error: 'The agent run ended without a reply.',
+      agent: { id: 'agent_1', name: null },
     });
   });
 
@@ -737,17 +755,18 @@ describe('getReply', () => {
     });
   });
 
-  it('a failed conversation lookup leaves the agent out instead of failing', async () => {
+  it('a failed conversation lookup is conversation_not_found (fail closed), reading nothing', async () => {
     const c = fakeClient({
       routes: {
         'GET /api/agents/chat/status/c1': { active: true, status: 'running' },
         'GET /api/convos/c1': new LibreError('upstream down', { status: 502 }),
       },
     });
-    await expect(getReply(c, { conversation_id: 'c1' }, QUICK)).resolves.toEqual({
-      status: 'running',
-      conversation_id: 'c1',
+    await expect(getReply(c, { conversation_id: 'c1' }, QUICK)).rejects.toMatchObject({
+      code: 'conversation_not_found',
+      message: 'No conversation c1 that you can access.',
     });
+    expect(statusReads(c)).toBe(0);
   });
 
   it('refuses an unknown conversation', async () => {

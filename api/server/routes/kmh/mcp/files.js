@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 const mime = require('mime');
 const { LibreError } = require('./libre');
-const { ToolError, agentRef, forAgent, resolveAgent } = require('./agents');
+const { ToolError, agentRef, assertToolsAllowed, forAgent, resolveAgent } = require('./agents');
 
 /**
  * KMH: an agent's knowledge files (tool_resource 'file_search'), through
@@ -34,6 +34,7 @@ async function knowledgeFiles(client, agent) {
     }
     throw err;
   }
+  assertToolsAllowed(full, agent);
   const ids = new Set(full?.tool_resources?.[TOOL_RESOURCE]?.file_ids ?? []);
   return files.filter((f) => ids.has(f.file_id));
 }

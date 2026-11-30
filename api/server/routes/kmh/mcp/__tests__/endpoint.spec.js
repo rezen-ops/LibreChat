@@ -13,6 +13,7 @@ const db = require('~/models');
 const { parseRoles, TOOL_POWER } = require('../roles');
 const { LibreError } = require('../libre');
 const { initialize } = require('..');
+const { AGENT_POLICY_FIELDS } = require('../policy');
 
 const ACCEPT = 'application/json, text/event-stream';
 const UA = 'claude-code/2.0';
@@ -51,7 +52,13 @@ const stratosAction = {
 };
 
 /** routes: "METHOD path" -> value | Error; streams: path -> frames. */
-function fakeClient({ routes = {}, streams = {} } = {}) {
+function fakeClient({ routes: given = {}, streams = {} } = {}) {
+  // KMH: conversation tools check the conversation's agent first (fail closed).
+  const routes = {
+    'GET /api/convos/c1': { conversationId: 'c1', agent_id: 'agent_1' },
+    'GET /api/messages/c1': [],
+    ...given,
+  };
   const sent = {};
   return {
     sent,
@@ -799,7 +806,7 @@ describe('POST /mcp', () => {
       expect(JSON.parse(textOf(res)).mcp_servers.map((s) => s.name)).toEqual(['notion']);
     });
 
-    it('by default detects blocked agents with one Agent query (id + tools only)', async () => {
+    it('by default detects blocked agents with one Agent query (policy fields only)', async () => {
       db.getAgents.mockResolvedValue([
         { id: 'agent_vn', tools: ['sys__all__sys_mcp_commslayer'] },
         { id: 'agent_1', tools: [] },
@@ -812,7 +819,7 @@ describe('POST /mcp', () => {
       expect(db.getAgents).toHaveBeenCalledTimes(1);
       expect(db.getAgents).toHaveBeenCalledWith(
         { id: { $in: ['agent_vn', 'agent_1'] } },
-        'id tools',
+        AGENT_POLICY_FIELDS,
       );
     });
 
@@ -824,6 +831,53 @@ describe('POST /mcp', () => {
       const res = await callTool(app, 'list_agents', {}, 'key-admin');
       expect(res.body.result.isError).toBe(true);
       expect(textOf(res)).toMatch(/^internal_error: /);
+    });
+
+    it('marks the audit row of a refusal the block caused with blocked: true', async () => {
+      const { build, audit } = setup(vnClient(), { blocked: ['agent_vn'] });
+      await callTool(await build(), 'get_agent', { agent: 'agent_vn' }, 'key-admin');
+      expect(audit.record.mock.calls[0][0]).toMatchObject({ outcome: 'error', blocked: true });
+    });
+
+    it('leaves blocked off other errors', async () => {
+      const { build, audit } = setup(vnClient(), { blocked: ['agent_vn'] });
+      await callTool(await build(), 'get_agent', { agent: 'agent_none' }, 'key-admin');
+      const row = audit.record.mock.calls[0][0];
+      expect(row).toMatchObject({
+        outcome: 'error',
+        error: expect.stringMatching(/^agent_not_found/),
+      });
+      expect(row).not.toHaveProperty('blocked');
+    });
+
+    it('list_skills hides a skill the injected skill lookup blocks, for an admin', async () => {
+      const client = vnClient();
+      client.listAll.mockImplementation(async (path) =>
+        path === '/api/skills'
+          ? [
+              { _id: 'skill_cs', name: 'CS Desk' },
+              { _id: 'skill_ok', name: 'Writer' },
+            ]
+          : [],
+      );
+      const audit = { record: jest.fn().mockResolvedValue(undefined) };
+      const blockedSkillIds = jest.fn(
+        async (ids) => new Set(ids.filter((id) => id === 'skill_cs')),
+      );
+      const app = express();
+      app.use(
+        '/mcp',
+        await initialize({
+          roles,
+          audit,
+          makeClient: () => client,
+          blockedAgentIds: async () => new Set(),
+          blockedSkillIds,
+        }),
+      );
+      const res = await callTool(app, 'list_skills', {}, 'key-admin');
+      expect(JSON.parse(textOf(res)).skills.map((s) => s.name)).toEqual(['Writer']);
+      expect(blockedSkillIds).toHaveBeenCalledWith(['skill_cs', 'skill_ok']);
     });
 
     it('the route uses the injected DB lookup', async () => {
