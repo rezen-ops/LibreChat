@@ -175,7 +175,22 @@ describe('getAgent', () => {
     r['GET /api/agents/agent_1/expanded'] = new LibreError('forbidden', { status: 403 });
     r['GET /api/agents/agent_1/capabilities'] = { id: 'agent_1', model: 'claude', skills: ['s'] };
     const out = await getAgent(fakeClient(r), 'agent_1');
-    expect(out).toEqual({ id: 'agent_1', model: 'claude', skills: ['s'], limited: true });
+    expect(out).toEqual({
+      id: 'agent_1',
+      name: 'Arrowhead',
+      model: 'claude',
+      skills: ['s'],
+      limited: true,
+    });
+  });
+
+  it('names the agent in the limited summary when found by name', async () => {
+    const r = base();
+    r['GET /api/agents/agent_1/expanded'] = new LibreError('forbidden', { status: 403 });
+    r['GET /api/agents/agent_1/capabilities'] = { model: 'claude' };
+    const c = fakeClient(r, { '/api/agents': [arrowhead()] });
+    const out = await getAgent(c, 'arrowhead');
+    expect(out).toMatchObject({ id: 'agent_1', name: 'Arrowhead', limited: true });
   });
 
   it('rethrows non-403 errors', async () => {

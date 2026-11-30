@@ -158,8 +158,9 @@ async function getAgent(client, ref) {
     agent = await client.json('GET', `${path}/expanded`);
   } catch (err) {
     if (err instanceof LibreError && err.status === 403) {
+      // The capabilities summary has no name: keep the one the lookup found.
       const summary = await client.json('GET', `${path}/capabilities`);
-      return { ...summary, limited: true };
+      return { ...summary, ...agentRef(found), limited: true };
     }
     throw err;
   }

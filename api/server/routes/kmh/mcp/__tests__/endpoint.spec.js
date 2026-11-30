@@ -476,6 +476,28 @@ describe('POST /mcp', () => {
       });
     });
 
+    it('get_agent on a view-only agent names it in the result and the audit', async () => {
+      const client = fakeClient({
+        routes: {
+          ...routes,
+          'GET /api/agents/agent_1/expanded': new LibreError('Forbidden', { status: 403 }),
+          'GET /api/agents/agent_1/capabilities': { id: 'agent_1', model: 'claude' },
+        },
+      });
+      const { build, audit } = setup(client);
+      const res = await callTool(await build(), 'get_agent', { agent: 'agent_1' });
+      expect(JSON.parse(textOf(res))).toMatchObject({
+        id: 'agent_1',
+        name: 'Arrowhead',
+        limited: true,
+      });
+      expect(audit.record.mock.calls[0][0]).toMatchObject({
+        outcome: 'ok',
+        agentId: 'agent_1',
+        agentName: 'Arrowhead',
+      });
+    });
+
     it('get_reply names the conversation agent', async () => {
       const client = fakeClient({
         routes: {
