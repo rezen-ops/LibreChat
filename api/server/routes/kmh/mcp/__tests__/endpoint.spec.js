@@ -479,7 +479,8 @@ describe('POST /mcp', () => {
     it('get_reply names the conversation agent', async () => {
       const client = fakeClient({
         routes: {
-          'GET /api/agents/chat/status/c1': { active: true, status: 'running' },
+          'GET /api/agents/chat/status/c1': { active: false },
+          'GET /api/messages/c1': [{ messageId: 'r1', isCreatedByUser: false, text: 'Hi' }],
           'GET /api/convos/c1': { conversationId: 'c1', agent_id: 'agent_1' },
           'GET /api/agents/agent_1': FULL,
         },

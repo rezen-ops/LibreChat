@@ -13,6 +13,12 @@ const APPROVAL_INSTRUCTION =
 
 const NO_PARENT = '00000000-0000-0000-0000-000000000000';
 const DEFAULT_WAIT_MS = 60000;
+/**
+ * Libre's status route shows a pending action about a second after the
+ * stream announced it, so a live run with none is re-read for this long.
+ */
+const SETTLE_MS = 3000;
+const SETTLE_EVERY_MS = 500;
 const MAX_ARGS_CHARS = 2000;
 const STRATOS_CREATE = 'stratos_create_campaigns';
 const STRATOS_SERVER = '_mcp_stratos-';
@@ -132,6 +138,25 @@ async function readStatus(client, conversationId) {
     }
     throw err;
   }
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** A live run that shows no pending action yet: it may be about to. */
+const unsettled = (status) => Boolean(status?.active) && !status.pendingAction;
+
+/**
+ * The status, re-read while it is unsettled for up to `settleMs`, so a
+ * pending action the stream already announced has time to show.
+ */
+async function settledStatus(client, conversationId, opts = {}) {
+  const { settleMs = SETTLE_MS, settleEveryMs = SETTLE_EVERY_MS } = opts;
+  let status = await readStatus(client, conversationId);
+  for (let waited = 0; unsettled(status) && waited < settleMs; waited += settleEveryMs) {
+    await sleep(settleEveryMs);
+    status = await readStatus(client, conversationId);
+  }
+  return status;
 }
 
 async function readMessages(client, conversationId) {
@@ -395,8 +420,8 @@ async function askAgent(client, { agent, message, conversation_id } = {}, opts =
 }
 
 /** A snapshot of where a conversation's latest run stands. */
-async function snapshot(client, { conversation_id } = {}) {
-  const status = await readStatus(client, conversation_id);
+async function snapshot(client, { conversation_id } = {}, known) {
+  const status = known ?? (await readStatus(client, conversation_id));
   if (status?.active) {
     if (status.status === 'requires_action' && status.pendingAction) {
       return approvalResult(conversation_id, status.pendingAction);
@@ -419,9 +444,15 @@ async function snapshot(client, { conversation_id } = {}) {
   return replyResult(conversation_id, messages);
 }
 
-/** The get_reply tool: the snapshot, naming the conversation's agent when known. */
-async function getReply(client, args = {}) {
-  const result = await snapshot(client, args);
+/**
+ * The get_reply tool: the snapshot, naming the conversation's agent when
+ * known. A running status is re-read briefly first, so get_reply straight
+ * after needs_approval sees the approval instead of running.
+ * @param {{ settleMs?: number, settleEveryMs?: number }} [opts]
+ */
+async function getReply(client, args = {}, opts = {}) {
+  const status = await settledStatus(client, args.conversation_id, opts);
+  const result = await snapshot(client, args, status);
   let agentId;
   try {
     agentId = await conversationAgentId(client, args.conversation_id);
@@ -435,16 +466,18 @@ async function getReply(client, args = {}) {
 
 /**
  * Pass on the person's explicit decision for a paused action. Only the caller,
- * relaying the person's own yes or no, ever reaches this.
+ * relaying the person's own yes or no, ever reaches this. Only the exact
+ * action_id is ever decided: a live run showing no action yet is re-read
+ * briefly; a different action, no run, or still none is action_expired.
  * @param {{ conversation_id: string, action_id: string, decision: 'approve'|'decline' }} args
- * @param {{ waitMs?: number }} [opts]
+ * @param {{ waitMs?: number, settleMs?: number, settleEveryMs?: number }} [opts]
  */
 async function approveAction(client, { conversation_id, action_id, decision } = {}, opts = {}) {
   const { waitMs = DEFAULT_WAIT_MS } = opts;
   if (decision !== 'approve' && decision !== 'decline') {
     throw new ToolError('invalid_decision', 'decision must be "approve" or "decline".');
   }
-  const status = await readStatus(client, conversation_id);
+  const status = await settledStatus(client, conversation_id, opts);
   const action = status?.active ? status.pendingAction : null;
   if (!action || action.actionId !== action_id) {
     throw new ToolError('action_expired', EXPIRED_MESSAGE);

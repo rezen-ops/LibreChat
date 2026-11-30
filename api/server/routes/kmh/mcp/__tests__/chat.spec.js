@@ -74,6 +74,16 @@ const final = (content, extra = {}) =>
   });
 const pending = (action) => msg({ event: 'on_pending_action', data: action });
 
+/** A short settle window, so tests that end on running stay fast. */
+const QUICK = { settleMs: 20, settleEveryMs: 5 };
+const statusReads = (c) => c.calls.filter((x) => x.path === '/api/agents/chat/status/c1').length;
+/** Status route answering `first` for the first `n` reads, then `then`. */
+const flips =
+  (n, first, then) =>
+  (reads = { count: 0 }) =>
+  () =>
+    ++reads.count <= n ? first : then;
+
 const agentRoute = { 'GET /api/agents/agent_1': { id: 'agent_1', name: 'Arrowhead' } };
 const started = {
   streamId: 'c1',
@@ -487,9 +497,65 @@ describe('getReply', () => {
     const c = fakeClient({
       routes: { 'GET /api/agents/chat/status/c1': { active: true, status: 'running' } },
     });
-    await expect(getReply(c, { conversation_id: 'c1' })).resolves.toEqual({
+    await expect(getReply(c, { conversation_id: 'c1' }, QUICK)).resolves.toEqual({
       status: 'running',
       conversation_id: 'c1',
+    });
+  });
+
+  it('waits out the status lag: returns needs_approval once the pending action shows', async () => {
+    const c = fakeClient({
+      routes: {
+        'GET /api/agents/chat/status/c1': flips(
+          2,
+          { active: true, status: 'running' },
+          { active: true, status: 'requires_action', pendingAction: stratosAction() },
+        )(),
+      },
+    });
+    const result = await getReply(c, { conversation_id: 'c1' }, QUICK);
+    expect(result.status).toBe('needs_approval');
+    expect(result.action.action_id).toBe('act_1');
+    expect(statusReads(c)).toBe(3);
+  });
+
+  it('reads the reply when the run finishes during the settle window', async () => {
+    const c = fakeClient({
+      routes: {
+        'GET /api/agents/chat/status/c1': flips(
+          1,
+          { active: true, status: 'running' },
+          { active: false },
+        )(),
+        'GET /api/messages/c1': [{ messageId: 'r1', isCreatedByUser: false, text: 'Done' }],
+      },
+    });
+    await expect(getReply(c, { conversation_id: 'c1' }, QUICK)).resolves.toEqual({
+      status: 'done',
+      conversation_id: 'c1',
+      reply: 'Done',
+    });
+  });
+
+  describe('with fake timers', () => {
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    it('by default re-checks a running status for about 3 s before answering running', async () => {
+      const c = fakeClient({
+        routes: { 'GET /api/agents/chat/status/c1': { active: true, status: 'running' } },
+      });
+      let settled = false;
+      const promise = getReply(c, { conversation_id: 'c1' }).then((r) => {
+        settled = true;
+        return r;
+      });
+      await jest.advanceTimersByTimeAsync(2900);
+      expect(settled).toBe(false);
+      await jest.advanceTimersByTimeAsync(200);
+      await expect(promise).resolves.toEqual({ status: 'running', conversation_id: 'c1' });
+      expect(statusReads(c)).toBeGreaterThanOrEqual(6);
+      expect(jest.getTimerCount()).toBe(0);
     });
   });
 
@@ -499,7 +565,7 @@ describe('getReply', () => {
         'GET /api/agents/chat/status/c1': new LibreError('SERVER_NOT_READY', { status: 503 }),
       },
     });
-    await expect(getReply(c, { conversation_id: 'c1' })).resolves.toEqual({
+    await expect(getReply(c, { conversation_id: 'c1' }, QUICK)).resolves.toEqual({
       status: 'running',
       conversation_id: 'c1',
     });
@@ -591,7 +657,7 @@ describe('getReply', () => {
         'GET /api/convos/c1': { conversationId: 'c1', agent_id: 'agent_1' },
       },
     });
-    await expect(getReply(c, { conversation_id: 'c1' })).resolves.toEqual({
+    await expect(getReply(c, { conversation_id: 'c1' }, QUICK)).resolves.toEqual({
       status: 'running',
       conversation_id: 'c1',
       agent: { id: 'agent_1', name: 'Arrowhead' },
@@ -605,7 +671,7 @@ describe('getReply', () => {
         'GET /api/convos/c1': new LibreError('upstream down', { status: 502 }),
       },
     });
-    await expect(getReply(c, { conversation_id: 'c1' })).resolves.toEqual({
+    await expect(getReply(c, { conversation_id: 'c1' }, QUICK)).resolves.toEqual({
       status: 'running',
       conversation_id: 'c1',
     });
@@ -776,6 +842,84 @@ describe('approveAction', () => {
       code: 'action_expired',
       message: 'This approval expired. Ask the agent again.',
     });
+    expect(statusReads(c)).toBe(1);
+    expect(posted(c, RESUME)).toHaveLength(0);
+  });
+
+  it('waits out the status lag: approves once the same action shows in status', async () => {
+    const c = fakeClient({
+      routes: {
+        'GET /api/agents/chat/status/c1': flips(
+          2,
+          { active: true, status: 'running' },
+          paused(stratosAction()),
+        )(),
+        'GET /api/convos/c1': { conversationId: 'c1', agent_id: 'agent_1' },
+        [RESUME]: { status: 'resuming' },
+      },
+      streams: { [RESUME_STREAM_C1]: [final([text('Filed.')])] },
+    });
+    const result = await approveAction(
+      c,
+      { conversation_id: 'c1', action_id: 'act_1', decision: 'approve' },
+      { waitMs: 1000, ...QUICK },
+    );
+    expect(statusReads(c)).toBe(3);
+    expect(posted(c, RESUME)).toEqual([
+      expect.objectContaining({
+        actionId: 'act_1',
+        decisions: [{ tool_call_id: 'tc_1', decision: 'approve' }],
+      }),
+    ]);
+    expect(result).toMatchObject({ status: 'done', reply: 'Filed.' });
+  });
+
+  it('a different action is action_expired at once, without waiting or posting resume', async () => {
+    const c = fakeClient({
+      routes: {
+        'GET /api/agents/chat/status/c1': paused(stratosAction({ actionId: 'act_other' })),
+        [RESUME]: { status: 'resuming' },
+      },
+    });
+    await expect(
+      approveAction(
+        c,
+        { conversation_id: 'c1', action_id: 'act_1', decision: 'approve' },
+        { settleMs: 60000, settleEveryMs: 30000 },
+      ),
+    ).rejects.toMatchObject({ code: 'action_expired' });
+    expect(statusReads(c)).toBe(1);
+    expect(posted(c, RESUME)).toHaveLength(0);
+  });
+
+  it('a different action showing up after the lag is still action_expired', async () => {
+    const c = fakeClient({
+      routes: {
+        'GET /api/agents/chat/status/c1': flips(
+          1,
+          { active: true, status: 'running' },
+          paused(stratosAction({ actionId: 'act_other' })),
+        )(),
+        [RESUME]: { status: 'resuming' },
+      },
+    });
+    await expect(
+      approveAction(c, { conversation_id: 'c1', action_id: 'act_1', decision: 'approve' }, QUICK),
+    ).rejects.toMatchObject({ code: 'action_expired' });
+    expect(posted(c, RESUME)).toHaveLength(0);
+  });
+
+  it('an action that never shows is action_expired after the window', async () => {
+    const c = fakeClient({
+      routes: {
+        'GET /api/agents/chat/status/c1': { active: true, status: 'running' },
+        [RESUME]: { status: 'resuming' },
+      },
+    });
+    await expect(
+      approveAction(c, { conversation_id: 'c1', action_id: 'act_1', decision: 'approve' }, QUICK),
+    ).rejects.toMatchObject({ code: 'action_expired' });
+    expect(statusReads(c)).toBe(5);
     expect(posted(c, RESUME)).toHaveLength(0);
   });
 
