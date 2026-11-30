@@ -21,6 +21,7 @@ const QUESTION_MESSAGE =
   'This agent asked a question that the MCP cannot answer yet; continue in the Libre UI.';
 const STOPPED_MESSAGE = 'The agent run was stopped before it finished.';
 const FAILED_MESSAGE = 'The agent run ended with an error.';
+const EMPTY_MESSAGE = 'The agent run ended without a reply.';
 const TIMEOUT = Symbol('timeout');
 
 const enc = encodeURIComponent;
@@ -41,6 +42,18 @@ function errorText(data, fallback) {
   }
   const candidates = [data?.error, data?.error?.message, data?.message];
   return candidates.find((m) => typeof m === 'string' && m) ?? fallback;
+}
+
+/**
+ * Libre saves a failed run as `type: 'error'` content parts and leaves the
+ * message's own `error` flag false. Their joined text, or null when none.
+ */
+function errorPartText(message) {
+  const parts = Array.isArray(message?.content) ? message.content : [];
+  const texts = parts
+    .filter((p) => p?.type === 'error')
+    .map((p) => errorText(p.error, FAILED_MESSAGE));
+  return texts.length > 0 ? texts.join('\n') : null;
 }
 
 function parseArgs(args) {
@@ -143,6 +156,15 @@ function replyResult(conversationId, messages) {
     };
   }
   const reply = textOf(last);
+  const failure = errorPartText(last);
+  if (failure) {
+    return {
+      status: 'error',
+      conversation_id: conversationId,
+      error: failure,
+      ...(reply ? { reply } : {}),
+    };
+  }
   if (last.error) {
     return { status: 'error', conversation_id: conversationId, error: reply || FAILED_MESSAGE };
   }
@@ -213,13 +235,18 @@ async function followStream(client, path, conversationId, { waitMs, decidedActio
         ...partial,
       };
     }
-    if (data.error) {
+    const failure = errorPartText(data.responseMessage);
+    if (failure || data.error) {
       return {
         status: 'error',
         conversation_id: conversationId,
-        error: errorText(data, FAILED_MESSAGE),
+        error: failure ?? errorText(data, FAILED_MESSAGE),
         ...partial,
       };
+    }
+    // A finished run with no text at all did not answer: never report it as done.
+    if (!reply) {
+      return { status: 'error', conversation_id: conversationId, error: EMPTY_MESSAGE };
     }
     return { status: 'done', conversation_id: conversationId, reply };
   }
@@ -379,11 +406,13 @@ async function snapshot(client, { conversation_id } = {}) {
   const messages = await readMessages(client, conversation_id);
   if (status?.status === 'error' || status?.status === 'aborted') {
     const last = messages[messages.length - 1];
-    const reply = last && !last.isCreatedByUser ? textOf(last) : '';
+    const saved = last && !last.isCreatedByUser ? last : null;
+    const reply = saved ? textOf(saved) : '';
     return {
       status: 'error',
       conversation_id,
-      error: status.status === 'aborted' ? STOPPED_MESSAGE : FAILED_MESSAGE,
+      error:
+        status.status === 'aborted' ? STOPPED_MESSAGE : (errorPartText(saved) ?? FAILED_MESSAGE),
       ...(reply ? { reply } : {}),
     };
   }

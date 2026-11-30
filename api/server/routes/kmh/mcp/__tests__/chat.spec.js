@@ -381,6 +381,48 @@ describe('askAgent', () => {
     expect(result.error).toMatch(/stopped/);
   });
 
+  it('reports a final frame carrying an error content part as an error, with its text', async () => {
+    const c = fakeClient({
+      routes: { ...agentRoute, [START]: started },
+      streams: {
+        [STREAM_C1]: [
+          final([
+            { type: 'error', error: 'temperature is not supported when thinking is enabled' },
+          ]),
+        ],
+      },
+    });
+    const result = await askAgent(c, { agent: 'agent_1', message: 'go' }, { waitMs: 1000 });
+    expect(result).toEqual({
+      status: 'error',
+      conversation_id: 'c1',
+      error: 'temperature is not supported when thinking is enabled',
+      agent: { id: 'agent_1', name: 'Arrowhead' },
+    });
+  });
+
+  it('keeps partial text alongside an error content part', async () => {
+    const c = fakeClient({
+      routes: { ...agentRoute, [START]: started },
+      streams: {
+        [STREAM_C1]: [final([text('Half'), { type: 'error', error: 'Model overloaded' }])],
+      },
+    });
+    const result = await askAgent(c, { agent: 'agent_1', message: 'go' }, { waitMs: 1000 });
+    expect(result).toMatchObject({ status: 'error', error: 'Model overloaded', reply: 'Half' });
+  });
+
+  it('reports a final frame with no text at all as an error, never an empty done', async () => {
+    const c = fakeClient({
+      routes: { ...agentRoute, [START]: started },
+      streams: { [STREAM_C1]: [final([{ type: 'tool_call', tool_call: {} }])] },
+    });
+    const result = await askAgent(c, { agent: 'agent_1', message: 'go' }, { waitMs: 1000 });
+    expect(result).toMatchObject({ status: 'error', conversation_id: 'c1' });
+    expect(result.error).toMatch(/without a reply/);
+    expect(result).not.toHaveProperty('reply');
+  });
+
   it.each([
     ['a reconcile frame', [msg({ final: true, reconcile: true, reconcileReason: 'x' })]],
     ['a 404 stream', new LibreError('gone', { status: 404 })],
@@ -491,6 +533,54 @@ describe('getReply', () => {
     const result = await getReply(c, { conversation_id: 'c1' });
     expect(result).toMatchObject({ status: 'error', conversation_id: 'c1' });
     expect(result.error).toMatch(/error/);
+  });
+
+  it('reports a saved reply holding an error content part as an error, with its text', async () => {
+    const c = fakeClient({
+      routes: {
+        'GET /api/agents/chat/status/c1': { active: false },
+        'GET /api/messages/c1': [
+          { messageId: 'u1', isCreatedByUser: true, text: 'q' },
+          {
+            messageId: 'r1',
+            isCreatedByUser: false,
+            error: false,
+            text: '',
+            content: [
+              {
+                type: 'error',
+                error: 'temperature is not supported when thinking is enabled',
+              },
+            ],
+          },
+        ],
+      },
+    });
+    await expect(getReply(c, { conversation_id: 'c1' })).resolves.toEqual({
+      status: 'error',
+      conversation_id: 'c1',
+      error: 'temperature is not supported when thinking is enabled',
+    });
+  });
+
+  it('reports an error content part from the reconcile path as an error', async () => {
+    const c = fakeClient({
+      routes: {
+        ...agentRoute,
+        [START]: started,
+        'GET /api/messages/c1': [
+          { messageId: 'u1', isCreatedByUser: true, text: 'go' },
+          {
+            messageId: 'r1',
+            isCreatedByUser: false,
+            content: [{ type: 'error', error: 'Rate limited' }],
+          },
+        ],
+      },
+      streams: { [STREAM_C1]: [msg({ final: true, reconcile: true })] },
+    });
+    const result = await askAgent(c, { agent: 'agent_1', message: 'go' }, { waitMs: 1000 });
+    expect(result).toMatchObject({ status: 'error', error: 'Rate limited' });
   });
 
   it("names the conversation's agent when it is known", async () => {

@@ -325,6 +325,39 @@ describe('POST /mcp', () => {
     });
   });
 
+  it('flags an ask_agent run saved as an error content part as an error, audited as error', async () => {
+    const client = fakeClient({
+      routes: { 'GET /api/agents/agent_1': ARROWHEAD, 'POST /api/agents/chat/agents': STARTED },
+      streams: {
+        [STREAM_C1]: [
+          msg({
+            final: true,
+            responseMessage: {
+              text: '',
+              error: false,
+              content: [
+                { type: 'error', error: 'temperature is not supported when thinking is enabled' },
+              ],
+            },
+          }),
+        ],
+      },
+    });
+    const { build, audit } = setup(client);
+    const res = await callTool(await build(), 'ask_agent', { agent: 'agent_1', message: 'Hi' });
+    expect(res.body.result.isError).toBe(true);
+    expect(JSON.parse(textOf(res))).toMatchObject({
+      status: 'error',
+      error: 'temperature is not supported when thinking is enabled',
+    });
+    expect(audit.record.mock.calls[0][0]).toMatchObject({
+      tool: 'ask_agent',
+      outcome: 'error',
+      error: 'run_error',
+      agentId: 'agent_1',
+    });
+  });
+
   it('never audits the agent text of a saved errored reply', async () => {
     const client = fakeClient({
       routes: {
