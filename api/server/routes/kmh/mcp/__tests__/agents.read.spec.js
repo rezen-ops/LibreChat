@@ -224,4 +224,9 @@ describe('catalogues', () => {
       { name: 's2', title: 'Two' },
     ]);
   });
+  it('listMcpServers waits longer than the default for the cold MCP catalogue', async () => {
+    const c = fakeClient({ 'GET /api/mcp/tools': { servers: {} } });
+    await listMcpServers(c);
+    expect(c.json).toHaveBeenCalledWith('GET', '/api/mcp/tools', { timeoutMs: 120000 });
+  });
 });

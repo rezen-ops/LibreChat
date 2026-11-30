@@ -69,6 +69,14 @@ describe('libre loopback client', () => {
       expect(err.message).toMatch(/check list_agent_files before retrying/);
     });
 
+    it('a json call can ask for a longer deadline', async () => {
+      const { client } = make(async () => jsonRes({}));
+      const spy = jest.spyOn(AbortSignal, 'timeout');
+      await client.json('GET', '/api/mcp/tools', { timeoutMs: 120000 });
+      expect(spy).toHaveBeenCalledWith(120000);
+      spy.mockRestore();
+    });
+
     it('defaults to 30 seconds', async () => {
       const { client, fetch } = make(async () => jsonRes({}));
       const spy = jest.spyOn(AbortSignal, 'timeout');

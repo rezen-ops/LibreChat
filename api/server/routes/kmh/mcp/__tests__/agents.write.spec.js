@@ -320,6 +320,12 @@ describe('createAgent', () => {
     expect(c.sent['POST /api/agents']).toMatchObject({ skills: [], skills_enabled: false });
   });
 
+  it('skips the MCP catalogue when no servers are asked for', async () => {
+    const c = fakeClient(routes(), { '/api/skills': skills });
+    await createAgent(c, { name: 'Arrowhead' });
+    expect(c.calls).not.toContain('GET /api/mcp/tools');
+  });
+
   it('honours shared:false', async () => {
     const c = fakeClient(routes(), { '/api/skills': skills });
     const res = await createAgent(c, { name: 'Arrowhead', shared: false });
@@ -361,6 +367,12 @@ describe('updateAgent', () => {
       { '/api/skills': skills },
     );
   };
+
+  it('skips the MCP catalogue when no server fields are given', async () => {
+    const c = setup(() => ({ name: 'Arrowhead Co' }));
+    await updateAgent(c, 'agent_1', { name: 'Arrowhead Co' });
+    expect(c.calls).not.toContain('GET /api/mcp/tools');
+  });
 
   it('appends a server to the existing tools', async () => {
     const c = setup(() => ({

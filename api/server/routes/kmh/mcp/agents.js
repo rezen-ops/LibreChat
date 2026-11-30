@@ -108,8 +108,15 @@ async function listModels(client) {
   }));
 }
 
+/**
+ * Libre connects to every configured MCP server on a user's first catalogue
+ * read after a restart (~30 s for 124 servers), so this one call gets longer
+ * than the client's default deadline.
+ */
+const MCP_CATALOGUE_TIMEOUT_MS = 120_000;
+
 async function listMcpServers(client) {
-  const res = await client.json('GET', '/api/mcp/tools');
+  const res = await client.json('GET', '/api/mcp/tools', { timeoutMs: MCP_CATALOGUE_TIMEOUT_MS });
   return Object.entries(res?.servers ?? {}).map(([key, s]) => ({
     name: s?.name ?? key,
     title: s?.title ?? s?.name ?? key,
@@ -376,7 +383,10 @@ async function createAgent(client, input) {
     throw new ToolError('invalid_input', 'An agent needs a name.');
   }
   const dropped = [];
-  const [catalogue, known] = await Promise.all([skillCatalogue(client), knownServers(client)]);
+  const [catalogue, known] = await Promise.all([
+    skillCatalogue(client),
+    input.mcp_servers !== undefined ? knownServers(client) : null,
+  ]);
 
   const base = input.from_agent ? await copySource(client, input.from_agent) : {};
 
@@ -443,10 +453,13 @@ async function createAgent(client, input) {
 async function updateAgent(client, ref, input = {}) {
   const found = await resolveAgent(client, ref);
   const dropped = [];
+  const touchesServers = ['mcp_servers', 'add_mcp_servers', 'remove_mcp_servers'].some(
+    (k) => input[k] !== undefined,
+  );
   const [cur, catalogue, known] = await Promise.all([
     expanded(client, found.id),
     skillCatalogue(client),
-    knownServers(client),
+    touchesServers ? knownServers(client) : null,
   ]);
   const before = view(cur, catalogue.byId);
   const patch = {};
@@ -479,9 +492,6 @@ async function updateAgent(client, ref, input = {}) {
     }
   }
 
-  const touchesServers = ['mcp_servers', 'add_mcp_servers', 'remove_mcp_servers'].some(
-    (k) => input[k] !== undefined,
-  );
   if (touchesServers) {
     const current = before.mcp_servers;
     const replaced = input.mcp_servers !== undefined;
@@ -570,6 +580,7 @@ async function deleteAgent(client, ref, confirmName) {
 }
 
 module.exports = {
+  MCP_CATALOGUE_TIMEOUT_MS,
   ToolError,
   agentRef,
   resolveAgent,

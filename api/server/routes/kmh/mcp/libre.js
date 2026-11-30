@@ -134,12 +134,12 @@ function createLibreClient({
   }
 
   /** json and form calls get a deadline; streams keep their own signal. */
-  async function send(path, init, query, timeoutHint = '') {
+  async function send(path, init, query, timeoutHint = '', limitMs = timeoutMs) {
     try {
-      return await sendOnce(path, { ...init, signal: AbortSignal.timeout(timeoutMs) }, query);
+      return await sendOnce(path, { ...init, signal: AbortSignal.timeout(limitMs) }, query);
     } catch (err) {
       if (err?.name === 'TimeoutError') {
-        const message = `Libre did not answer within ${timeoutMs} ms (${path}).${timeoutHint}`;
+        const message = `Libre did not answer within ${limitMs} ms (${path}).${timeoutHint}`;
         throw new LibreError(message, { status: 504, code: 'libre_timeout' });
       }
       throw err;
@@ -166,7 +166,8 @@ function createLibreClient({
     }
   }
 
-  async function json(method, path, { body, query } = {}) {
+  /** `timeoutMs` overrides the client's deadline for one slow-but-legitimate call. */
+  async function json(method, path, { body, query, timeoutMs: limitMs } = {}) {
     const hasBody = body !== undefined;
     return send(
       path,
@@ -179,6 +180,8 @@ function createLibreClient({
         ...(hasBody ? { body: JSON.stringify(body) } : {}),
       },
       query,
+      '',
+      limitMs ?? timeoutMs,
     );
   }
 
