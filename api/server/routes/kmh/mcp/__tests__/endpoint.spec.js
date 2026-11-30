@@ -7,9 +7,10 @@ jest.mock('~/models', () => ({
   getAgents: jest.fn(),
 }));
 
+const http = require('http');
 const express = require('express');
-const request = require('supertest');
 const db = require('~/models');
+const { listenOnLoopback, loopbackRequest, closeLoopbackServers } = require('~/test/loopback');
 const { parseRoles, TOOL_POWER } = require('../roles');
 const { LibreError } = require('../libre');
 const { initialize } = require('..');
@@ -108,8 +109,8 @@ function setup(client = fakeClient(), { roles: roleMap = roles, blocked = [] } =
   return { audit, makeClient, client, build, blockedAgentIds };
 }
 
-function rpc(app, body, key = 'key-user') {
-  const req = request(app).post('/mcp').set('Accept', ACCEPT).set('User-Agent', UA);
+async function rpc(app, body, key = 'key-user') {
+  const req = (await loopbackRequest(app)).post('/mcp').set('Accept', ACCEPT).set('User-Agent', UA);
   if (key) {
     req.set('Authorization', `Bearer ${key}`);
   }
@@ -126,41 +127,39 @@ const textOf = (res) => res.body.result.content[0].text;
  * answer: a status here proves the server answered before reading the body.
  * (Sending the whole body races the server closing the socket: ECONNRESET.)
  */
-function statusBeforeBody(app, key) {
-  const http = require('http');
+async function statusBeforeBody(app, key) {
+  const server = await listenOnLoopback(app);
   return new Promise((resolve, reject) => {
-    const server = app.listen(0, '127.0.0.1', () => {
-      const done = (value) => {
-        clearTimeout(timer);
-        req.destroy();
-        server.close();
-        resolve(value);
-      };
-      const timer = setTimeout(() => done('no answer before the body'), 2000);
-      const req = http.request({
-        host: '127.0.0.1',
-        port: server.address().port,
-        method: 'POST',
-        path: '/mcp',
-        headers: {
-          Accept: ACCEPT,
-          'Content-Type': 'application/json',
-          'Content-Length': 16 * 1024 * 1024,
-          ...(key ? { Authorization: `Bearer ${key}` } : {}),
-        },
-      });
-      req.on('response', (res) => done(res.statusCode));
-      req.on('error', (err) => {
-        clearTimeout(timer);
-        server.close();
-        reject(err);
-      });
-      req.write(
-        '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{"base64":"AAAA',
-      );
+    const done = (value) => {
+      clearTimeout(timer);
+      req.destroy();
+      resolve(value);
+    };
+    const timer = setTimeout(() => done('no answer before the body'), 2000);
+    const req = http.request({
+      host: '127.0.0.1',
+      port: server.address().port,
+      method: 'POST',
+      path: '/mcp',
+      headers: {
+        Accept: ACCEPT,
+        'Content-Type': 'application/json',
+        'Content-Length': 16 * 1024 * 1024,
+        ...(key ? { Authorization: `Bearer ${key}` } : {}),
+      },
     });
+    req.on('response', (res) => done(res.statusCode));
+    req.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    req.write(
+      '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{"base64":"AAAA',
+    );
   });
 }
+
+afterEach(closeLoopbackServers);
 
 beforeEach(() => {
   db.validateAgentApiKey.mockImplementation(async (key) =>
@@ -894,7 +893,7 @@ describe('POST /mcp', () => {
 
   it('answers 400 JSON-RPC to an authenticated body that is not JSON', async () => {
     const { build } = setup();
-    const res = await request(await build())
+    const res = await (await loopbackRequest(await build()))
       .post('/mcp')
       .set('Authorization', 'Bearer key-user')
       .set('Content-Type', 'application/json')
@@ -905,7 +904,7 @@ describe('POST /mcp', () => {
 
   it.each(['get', 'delete', 'put', 'patch'])('answers 405 to %s', async (method) => {
     const { build } = setup();
-    const res = await request(await build())
+    const res = await (await loopbackRequest(await build()))
       [method]('/mcp')
       .set('Authorization', 'Bearer key-user');
     expect(res.status).toBe(405);

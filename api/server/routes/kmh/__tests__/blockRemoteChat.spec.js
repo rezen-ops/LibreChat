@@ -1,5 +1,5 @@
 const express = require('express');
-const request = require('supertest');
+const { loopbackRequest, closeLoopbackServers } = require('~/test/loopback');
 const blockRemoteChat = require('../blockRemoteChat');
 
 const blocked = {
@@ -9,12 +9,14 @@ const blocked = {
   },
 };
 
-function buildApp() {
+function serve() {
   const app = express();
   app.use(blockRemoteChat);
   app.use((_req, res) => res.json({ passed: true }));
-  return app;
+  return loopbackRequest(app);
 }
+
+afterEach(closeLoopbackServers);
 
 describe('blockRemoteChat', () => {
   it.each([
@@ -25,31 +27,31 @@ describe('blockRemoteChat', () => {
     '/v1/responses/',
     '/v1/RESPONSES',
   ])('blocks POST %s', async (path) => {
-    const res = await request(buildApp()).post(path).send({});
+    const res = await (await serve()).post(path).send({});
     expect(res.status).toBe(403);
     expect(res.body).toEqual(blocked);
   });
 
   it('blocks POST under /v1/responses/', async () => {
-    const res = await request(buildApp()).post('/v1/responses/resp_1/cancel').send({});
+    const res = await (await serve()).post('/v1/responses/resp_1/cancel').send({});
     expect(res.status).toBe(403);
     expect(res.body).toEqual(blocked);
   });
 
   it('passes GET /v1/models', async () => {
-    const res = await request(buildApp()).get('/v1/models');
+    const res = await (await serve()).get('/v1/models');
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ passed: true });
   });
 
   it('passes GET /v1/responses', async () => {
-    const res = await request(buildApp()).get('/v1/responses');
+    const res = await (await serve()).get('/v1/responses');
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ passed: true });
   });
 
   it('passes POST /chat/agents', async () => {
-    const res = await request(buildApp()).post('/chat/agents').send({});
+    const res = await (await serve()).post('/chat/agents').send({});
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ passed: true });
   });
