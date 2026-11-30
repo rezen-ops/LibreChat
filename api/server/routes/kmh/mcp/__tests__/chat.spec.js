@@ -19,6 +19,8 @@ function fakeClient({ routes = {}, streams = {} } = {}) {
   const calls = [];
   const signals = [];
   return {
+    // KMH: no agent uses a blocked MCP server here (blocked.spec.js covers that).
+    blockedAgentIds: jest.fn(async () => new Set()),
     calls,
     signals,
     json: jest.fn(async (method, path, opts = {}) => {

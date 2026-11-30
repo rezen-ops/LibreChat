@@ -4,6 +4,7 @@ jest.mock('~/models', () => ({
   isAgentTriggerPrincipalActive: jest.fn(),
   getRoleByName: jest.fn(),
   getAgentApiKeyById: jest.fn(),
+  getAgents: jest.fn(),
 }));
 
 const express = require('express');
@@ -87,15 +88,17 @@ const STARTED = { streamId: 'c1', conversationId: 'c1', generationCreatedAt: 111
 const STREAM_C1 = '/api/agents/chat/stream/c1?generationCreatedAt=111&generationProtocolVersion=2';
 const msg = (data) => ({ event: 'message', data });
 
-function setup(client = fakeClient(), { roles: roleMap = roles } = {}) {
+/** blocked: the agent ids the (faked) DB lookup reports as using a blocked MCP server. */
+function setup(client = fakeClient(), { roles: roleMap = roles, blocked = [] } = {}) {
   const audit = { record: jest.fn().mockResolvedValue(undefined) };
   const makeClient = jest.fn(() => client);
+  const blockedAgentIds = jest.fn(async (ids) => new Set(ids.filter((id) => blocked.includes(id))));
   const build = async () => {
     const app = express();
-    app.use('/mcp', await initialize({ roles: roleMap, audit, makeClient }));
+    app.use('/mcp', await initialize({ roles: roleMap, audit, makeClient, blockedAgentIds }));
     return app;
   };
-  return { audit, makeClient, client, build };
+  return { audit, makeClient, client, build, blockedAgentIds };
 }
 
 function rpc(app, body, key = 'key-user') {
@@ -718,6 +721,115 @@ describe('POST /mcp', () => {
         'USER',
         'ADMIN',
       ]);
+    });
+  });
+
+  describe('Commslayer is blocked for every role, admins included', () => {
+    const VN = { id: 'agent_vn', _id: 'mongoVN', name: 'VigorNatura Support', isEditable: true };
+    const vnClient = () =>
+      fakeClient({
+        routes: {
+          LIST: [VN, { ...ARROWHEAD, isEditable: true }],
+          'GET /api/agents/agent_vn': VN,
+          'GET /api/agents/agent_vn/expanded': { ...VN, tools: ['sys__all__sys_mcp_commslayer'] },
+          'GET /api/config': {
+            modelSpecs: {
+              list: [
+                { name: 'smart', default: true, preset: { model: 'm', endpoint: 'anthropic' } },
+              ],
+            },
+          },
+          'GET /api/mcp/tools': {
+            servers: { commslayer: { name: 'commslayer', title: 'Commslayer' }, notion: {} },
+          },
+          'POST /api/agents': { id: 'agent_new' },
+        },
+      });
+
+    it('list_agents leaves the blocked agent out for an admin', async () => {
+      const { build } = setup(vnClient(), { blocked: ['agent_vn'] });
+      const res = await callTool(await build(), 'list_agents', {}, 'key-admin');
+      const { agents } = JSON.parse(textOf(res));
+      expect(agents.map((a) => a.id)).toEqual(['agent_1']);
+      expect(textOf(res)).not.toMatch(/VigorNatura/);
+    });
+
+    it.each(['agent_vn', 'VigorNatura Support'])(
+      'get_agent %p is agent_not_found for an admin, audited as error',
+      async (ref) => {
+        const { build, audit, client } = setup(vnClient(), { blocked: ['agent_vn'] });
+        const res = await callTool(await build(), 'get_agent', { agent: ref }, 'key-admin');
+        expect(res.body.result.isError).toBe(true);
+        expect(textOf(res)).toMatch(/^agent_not_found: No agent/);
+        expect(textOf(res)).not.toMatch(/commslayer/i);
+        expect(client.json).not.toHaveBeenCalledWith('GET', '/api/agents/agent_vn/expanded');
+        expect(audit.record.mock.calls[0][0]).toMatchObject({
+          role: 'ADMIN',
+          tool: 'get_agent',
+          outcome: 'error',
+          error: expect.stringMatching(/^agent_not_found: /),
+        });
+      },
+    );
+
+    it('create_agent with commslayer is server_not_allowed for an admin, with no POST', async () => {
+      const { build, audit, client } = setup(vnClient(), { blocked: ['agent_vn'] });
+      const res = await callTool(
+        await build(),
+        'create_agent',
+        { name: 'Desk', mcp_servers: ['commslayer'] },
+        'key-admin',
+      );
+      expect(res.body.result.isError).toBe(true);
+      expect(textOf(res)).toBe(
+        "server_not_allowed: Commslayer belongs to the E-commerce department and can't be used through the team MCP.",
+      );
+      expect(client.sent['POST /api/agents']).toBeUndefined();
+      expect(audit.record.mock.calls[0][0]).toMatchObject({
+        role: 'ADMIN',
+        tool: 'create_agent',
+        outcome: 'error',
+        error: expect.stringMatching(/^server_not_allowed: /),
+      });
+    });
+
+    it('list_mcp_servers leaves commslayer out for an admin', async () => {
+      const { build } = setup(vnClient());
+      const res = await callTool(await build(), 'list_mcp_servers', {}, 'key-admin');
+      expect(JSON.parse(textOf(res)).mcp_servers.map((s) => s.name)).toEqual(['notion']);
+    });
+
+    it('by default detects blocked agents with one Agent query (id + tools only)', async () => {
+      db.getAgents.mockResolvedValue([
+        { id: 'agent_vn', tools: ['sys__all__sys_mcp_commslayer'] },
+        { id: 'agent_1', tools: [] },
+      ]);
+      const audit = { record: jest.fn().mockResolvedValue(undefined) };
+      const app = express();
+      app.use('/mcp', await initialize({ roles, audit, makeClient: () => vnClient() }));
+      const res = await callTool(app, 'list_agents', {}, 'key-admin');
+      expect(JSON.parse(textOf(res)).agents.map((a) => a.id)).toEqual(['agent_1']);
+      expect(db.getAgents).toHaveBeenCalledTimes(1);
+      expect(db.getAgents).toHaveBeenCalledWith(
+        { id: { $in: ['agent_vn', 'agent_1'] } },
+        'id tools',
+      );
+    });
+
+    it('fails closed when the Agent query fails', async () => {
+      db.getAgents.mockRejectedValue(new Error('db down'));
+      const audit = { record: jest.fn().mockResolvedValue(undefined) };
+      const app = express();
+      app.use('/mcp', await initialize({ roles, audit, makeClient: () => vnClient() }));
+      const res = await callTool(app, 'list_agents', {}, 'key-admin');
+      expect(res.body.result.isError).toBe(true);
+      expect(textOf(res)).toMatch(/^internal_error: /);
+    });
+
+    it('the route uses the injected DB lookup', async () => {
+      const { build, blockedAgentIds } = setup(vnClient(), { blocked: ['agent_vn'] });
+      await callTool(await build(), 'list_agents', {}, 'key-admin');
+      expect(blockedAgentIds).toHaveBeenCalledWith(['agent_vn', 'agent_1']);
     });
   });
 

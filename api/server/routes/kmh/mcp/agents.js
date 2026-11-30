@@ -1,4 +1,5 @@
 const { LibreError } = require('./libre');
+const { isBlockedServer, usesBlockedServer } = require('./policy');
 
 /**
  * KMH: agent lookup, catalogue and writes for the team MCP. Everything goes
@@ -49,25 +50,80 @@ async function forAgent(agent, fn) {
   }
 }
 
+const SERVER_NOT_ALLOWED =
+  "Commslayer belongs to the E-commerce department and can't be used through the team MCP.";
+
+/**
+ * The ids among `agents` that use a blocked MCP server (see policy.js): the
+ * client's DB-backed lookup (a viewer's agent read carries no tools), plus
+ * any agent whose tools, when shown, name one. No lookup means fail closed.
+ * @param {{ blockedAgentIds?: (ids: string[]) => Promise<Set<string>> }} client
+ * @param {Array<{ id?: string, tools?: string[] }>} agents
+ */
+async function blockedAmong(client, agents) {
+  if (typeof client?.blockedAgentIds !== 'function') {
+    throw new Error('KMH MCP: the client has no blocked-agent lookup; refusing to continue.');
+  }
+  const ids = agents.map((a) => a?.id).filter((id) => typeof id === 'string' && id);
+  const blocked = new Set(ids.length > 0 ? await client.blockedAgentIds(ids) : []);
+  for (const a of agents) {
+    if (a?.id && usesBlockedServer(a.tools)) {
+      blocked.add(a.id);
+    }
+  }
+  return blocked;
+}
+
+/** True when the agent with this id uses a blocked MCP server. */
+async function isAgentBlocked(client, id) {
+  return (await blockedAmong(client, [{ id }])).has(id);
+}
+
+/** Every agent's not-found answer; a blocked agent gets exactly the same one. */
+const notFoundById = (id) =>
+  new ToolError('agent_not_found', `No agent with id ${id} that you can access.`);
+
+/** create/update may never add a blocked server: refuse the whole call before any write. */
+function refuseBlockedServers(...lists) {
+  if (lists.some((list) => (list ?? []).some(isBlockedServer))) {
+    throw new ToolError('server_not_allowed', SERVER_NOT_ALLOWED);
+  }
+}
+
 function ownerOf(agent) {
   return agent.owner_contact?.name ?? agent.author ?? 'unknown owner';
 }
 
+/**
+ * The agent a ref names, by id or exact name. Every tool that takes an agent
+ * comes through here: an agent using a blocked MCP server (policy.js) answers
+ * exactly like a nonexistent one, and is left out of name matching.
+ */
 async function resolveAgent(client, ref) {
   const wanted = String(ref ?? '').trim();
   if (/^agent_/.test(wanted)) {
+    if (await isAgentBlocked(client, wanted)) {
+      throw notFoundById(wanted);
+    }
+    let agent;
     try {
-      return await client.json('GET', `/api/agents/${encodeURIComponent(wanted)}`);
+      agent = await client.json('GET', `/api/agents/${encodeURIComponent(wanted)}`);
     } catch (err) {
       if (err instanceof LibreError && (err.status === 404 || err.status === 403)) {
-        throw new ToolError('agent_not_found', `No agent with id ${wanted} that you can access.`);
+        throw notFoundById(wanted);
       }
       throw err;
     }
+    if (usesBlockedServer(agent?.tools)) {
+      throw notFoundById(wanted);
+    }
+    return agent;
   }
   const lower = wanted.toLowerCase();
   const all = await client.listAll('/api/agents', 'data');
-  const matches = all.filter((a) => typeof a.name === 'string' && a.name.toLowerCase() === lower);
+  const named = all.filter((a) => typeof a.name === 'string' && a.name.toLowerCase() === lower);
+  const blocked = await blockedAmong(client, named);
+  const matches = named.filter((a) => !blocked.has(a.id));
   if (matches.length === 0) {
     throw new ToolError(
       'agent_not_found',
@@ -84,10 +140,13 @@ async function resolveAgent(client, ref) {
   return matches[0];
 }
 
+/** The catalogue, without agents that use a blocked MCP server (policy.js). */
 async function listAgents(client, { search, category } = {}) {
   const needle = search ? String(search).toLowerCase() : null;
   const all = await client.listAll('/api/agents', 'data');
+  const blocked = await blockedAmong(client, all);
   return all
+    .filter((a) => !blocked.has(a.id))
     .filter((a) => !category || a.category === category)
     .filter(
       (a) =>
@@ -130,12 +189,15 @@ async function listModels(client) {
  */
 const MCP_CATALOGUE_TIMEOUT_MS = 120_000;
 
+/** The servers an agent can get, without blocked ones (policy.js). */
 async function listMcpServers(client) {
   const res = await client.json('GET', '/api/mcp/tools', { timeoutMs: MCP_CATALOGUE_TIMEOUT_MS });
-  return Object.entries(res?.servers ?? {}).map(([key, s]) => ({
-    name: s?.name ?? key,
-    title: s?.title ?? s?.name ?? key,
-  }));
+  return Object.entries(res?.servers ?? {})
+    .filter(([key, s]) => ![key, s?.name, s?.title].some(isBlockedServer))
+    .map(([key, s]) => ({
+      name: s?.name ?? key,
+      title: s?.title ?? s?.name ?? key,
+    }));
 }
 
 /**
@@ -406,6 +468,7 @@ async function createAgent(client, input) {
   if (!input?.name) {
     throw new ToolError('invalid_input', 'An agent needs a name.');
   }
+  refuseBlockedServers(input.mcp_servers);
   const dropped = [];
   const [catalogue, known] = await Promise.all([
     skillCatalogue(client),
@@ -475,6 +538,12 @@ async function createAgent(client, input) {
 }
 
 async function updateAgent(client, ref, input = {}) {
+  refuseBlockedServers(input.mcp_servers, input.add_mcp_servers);
+  // Removing a blocked server is a no-op: no agent the MCP reaches has one.
+  if (input.remove_mcp_servers !== undefined) {
+    const remove = input.remove_mcp_servers.filter((s) => !isBlockedServer(s));
+    input = { ...input, remove_mcp_servers: remove.length > 0 ? remove : undefined };
+  }
   const found = await resolveAgent(client, ref);
   return forAgent(found, () => applyUpdate(client, found, input));
 }
@@ -612,6 +681,7 @@ module.exports = {
   ToolError,
   agentRef,
   forAgent,
+  isAgentBlocked,
   resolveAgent,
   listAgents,
   getAgent,

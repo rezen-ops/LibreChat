@@ -19,6 +19,8 @@ function fakeClient(files = FILES, { expanded, deleted = { message: 'ok' } } = {
     tool_resources: { file_search: { file_ids: files.map((f) => f.file_id) } },
   };
   return {
+    // KMH: no agent uses a blocked MCP server here (blocked.spec.js covers that).
+    blockedAgentIds: jest.fn(async () => new Set()),
     calls,
     json: jest.fn(async (method, path, opts) => {
       calls.push({ method, path, opts });

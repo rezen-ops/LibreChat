@@ -13,6 +13,7 @@ const { createAudit } = require('./audit');
 const { createLibreClient, LibreError } = require('./libre');
 const { ToolError } = require('./agents');
 const { APPROVAL_INSTRUCTION } = require('./chat');
+const { createBlockedAgentIds } = require('./policy');
 const { TOOLS } = require('./tools');
 
 /**
@@ -194,14 +195,28 @@ function buildServer({ roles, audit, ctx, label }) {
 }
 
 /**
+ * Detects (never grants) agents that use a blocked MCP server, straight from
+ * the database: a caller who can only view an agent gets no tools over HTTP.
+ */
+const dbBlockedAgentIds = createBlockedAgentIds((ids) =>
+  db.getAgents({ id: { $in: ids } }, 'id tools'),
+);
+
+/**
  * @param {{
  *   roles?: Map<string, Set<string>>,
  *   audit?: { record: (row: object) => Promise<void> },
  *   makeClient?: typeof createLibreClient,
+ *   blockedAgentIds?: (ids: string[]) => Promise<Set<string>>,
  * }} [opts]
  * @returns {Promise<import('express').Router>}
  */
-async function initialize({ roles, audit, makeClient = createLibreClient } = {}) {
+async function initialize({
+  roles,
+  audit,
+  makeClient = createLibreClient,
+  blockedAgentIds = dbBlockedAgentIds,
+} = {}) {
   roles ??= loadRoles();
   if (!audit) {
     audit = createAudit({ collection: mongoose.connection.collection(AUDIT_COLLECTION) });
@@ -232,9 +247,14 @@ async function initialize({ roles, audit, makeClient = createLibreClient } = {})
     checkRemoteAgents,
     express.json({ limit: BODY_LIMIT }),
     async (req, res) => {
+      // The blocked-agent lookup rides on the client, so every module that
+      // takes the client enforces policy.js without each tool wiring it.
       const ctx = {
         user: req.user,
-        client: makeClient({ userId: req.user.id, callerIp: req.ip }),
+        client: {
+          ...makeClient({ userId: req.user.id, callerIp: req.ip }),
+          blockedAgentIds,
+        },
         via: null,
       };
       const server = buildServer({ roles, audit, ctx, label: clientLabel(req) });

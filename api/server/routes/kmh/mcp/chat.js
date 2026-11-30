@@ -1,6 +1,6 @@
 const { randomUUID } = require('crypto');
 const { LibreError } = require('./libre');
-const { ToolError, forAgent, resolveAgent } = require('./agents');
+const { ToolError, forAgent, isAgentBlocked, resolveAgent } = require('./agents');
 
 /**
  * KMH: run agents through Libre's own UI chat routes as the caller, so every
@@ -160,13 +160,14 @@ async function settledStatus(client, conversationId, opts = {}) {
   return status;
 }
 
+/** Every conversation's not-found answer; a blocked agent's gets exactly the same one. */
+const conversationNotFound = (conversationId) =>
+  new ToolError('conversation_not_found', `No conversation ${conversationId} that you can access.`);
+
 async function readMessages(client, conversationId) {
   const messages = await client.json('GET', `/api/messages/${enc(conversationId)}`);
   if (!Array.isArray(messages) || messages.length === 0) {
-    throw new ToolError(
-      'conversation_not_found',
-      `No conversation ${conversationId} that you can access.`,
-    );
+    throw conversationNotFound(conversationId);
   }
   return messages;
 }
@@ -215,6 +216,29 @@ async function conversationAgentId(client, conversationId) {
     }
     throw err;
   }
+}
+
+/**
+ * The conversation's agent id, refusing a conversation whose agent uses a
+ * blocked MCP server (policy.js) as if it did not exist. Every tool that
+ * takes a conversation_id comes through here before reading or running it.
+ * `tolerant`: a failed (non-404) conversation lookup yields undefined
+ * instead of throwing, for get_reply, which never failed on it.
+ */
+async function assertConversationAllowed(client, conversationId, { tolerant = false } = {}) {
+  let agentId;
+  try {
+    agentId = await conversationAgentId(client, conversationId);
+  } catch (err) {
+    if (tolerant && err instanceof LibreError) {
+      return undefined;
+    }
+    throw err;
+  }
+  if (agentId && (await isAgentBlocked(client, agentId))) {
+    throw conversationNotFound(conversationId);
+  }
+  return agentId;
 }
 
 /**
@@ -386,13 +410,13 @@ async function askAgent(client, { agent, message, conversation_id } = {}, opts =
   let agentId;
   if (conversation_id) {
     const status = await readStatus(client, conversation_id);
+    agentId = await assertConversationAllowed(client, conversation_id);
     if (status?.active) {
       throw busyError(conversation_id, status);
     }
     const messages = await readMessages(client, conversation_id);
     const lastReply = [...messages].reverse().find((m) => !m.isCreatedByUser);
     parentMessageId = (lastReply ?? messages[messages.length - 1]).messageId;
-    agentId = await conversationAgentId(client, conversation_id);
   }
   const resolved = await resolveAgent(client, agent);
   // A later error (start POST, stream) carries the answering agent for the audit.
@@ -416,6 +440,13 @@ async function startRun(
   client,
   { message, conversation_id, parentMessageId, agentId, resolved, answering, waitMs },
 ) {
+  // Belt and braces: re-check the agent about to run right before starting it.
+  const runs = agentId ?? resolved.id;
+  if (await isAgentBlocked(client, runs)) {
+    throw conversation_id
+      ? conversationNotFound(conversation_id)
+      : new ToolError('agent_not_found', `No agent with id ${runs} that you can access.`);
+  }
   const started = await client.json('POST', '/api/agents/chat/agents', {
     body: {
       text: message,
@@ -476,16 +507,11 @@ async function snapshot(client, { conversation_id } = {}, known) {
  * @param {{ settleMs?: number, settleEveryMs?: number }} [opts]
  */
 async function getReply(client, args = {}, opts = {}) {
+  const agentId = await assertConversationAllowed(client, args.conversation_id, {
+    tolerant: true,
+  });
   const status = await settledStatus(client, args.conversation_id, opts);
   const result = await snapshot(client, args, status);
-  let agentId;
-  try {
-    agentId = await conversationAgentId(client, args.conversation_id);
-  } catch (err) {
-    if (!(err instanceof LibreError)) {
-      throw err;
-    }
-  }
   return withAgent(client, agentId, result);
 }
 
@@ -503,6 +529,7 @@ async function approveAction(client, { conversation_id, action_id, decision } = 
   if (decision !== 'approve' && decision !== 'decline') {
     throw new ToolError('invalid_decision', 'decision must be "approve" or "decline".');
   }
+  const agentId = await assertConversationAllowed(client, conversation_id);
   const status = await settledStatus(client, conversation_id, opts);
   const action = status?.active ? status.pendingAction : null;
   if (!action || action.actionId !== action_id) {
@@ -516,7 +543,6 @@ async function approveAction(client, { conversation_id, action_id, decision } = 
     ...new Set([...action_requests, ...review_configs].map((r) => r?.tool_call_id).filter(Boolean)),
   ];
   const verdict = decision === 'approve' ? 'approve' : 'reject';
-  const agentId = await conversationAgentId(client, conversation_id);
   try {
     await client.json('POST', '/api/agents/chat/resume', {
       body: {
