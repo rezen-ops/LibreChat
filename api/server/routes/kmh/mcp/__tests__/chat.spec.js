@@ -322,6 +322,39 @@ describe('askAgent', () => {
     });
   });
 
+  it.each([
+    ['the start POST', { [START]: new LibreError('Too many requests', { status: 429 }) }, {}],
+    [
+      'the stream',
+      { [START]: started },
+      { [STREAM_C1]: new LibreError('upstream down', { status: 502 }) },
+    ],
+  ])('an error from %s carries the agent for the audit', async (_label, routes, streams) => {
+    const c = fakeClient({ routes: { ...agentRoute, ...routes }, streams });
+    const err = await askAgent(c, { agent: 'agent_1', message: 'go' }, { waitMs: 1000 }).catch(
+      (e) => e,
+    );
+    expect(err).toBeInstanceOf(LibreError);
+    expect(err.agent).toEqual({ id: 'agent_1', name: 'Arrowhead' });
+  });
+
+  it("an error on a continued conversation carries the conversation's agent", async () => {
+    const c = fakeClient({
+      routes: {
+        ...agentRoute,
+        'GET /api/agents/chat/status/c1': { active: false },
+        'GET /api/messages/c1': [{ messageId: 'r1', isCreatedByUser: false }],
+        'GET /api/convos/c1': { conversationId: 'c1', agent_id: 'agent_conv' },
+        'GET /api/agents/agent_conv': { id: 'agent_conv', name: 'Lyra' },
+        [START]: new LibreError('Forbidden', { status: 403 }),
+      },
+    });
+    const err = await askAgent(c, { agent: 'agent_1', message: 'x', conversation_id: 'c1' }).catch(
+      (e) => e,
+    );
+    expect(err.agent).toEqual({ id: 'agent_conv', name: 'Lyra' });
+  });
+
   it('returns an error for an ask_user_question pause', async () => {
     const c = fakeClient({
       routes: { ...agentRoute, [START]: started },
@@ -347,6 +380,22 @@ describe('askAgent', () => {
   describe('with fake timers', () => {
     beforeEach(() => jest.useFakeTimers());
     afterEach(() => jest.useRealTimers());
+
+    it('by default waits 45 s for the stream', async () => {
+      const c = fakeClient({
+        routes: { ...agentRoute, [START]: started },
+        streams: { [STREAM_C1]: [HANG] },
+      });
+      let settled = false;
+      const promise = askAgent(c, { agent: 'agent_1', message: 'slow' }).then((r) => {
+        settled = true;
+        return r;
+      });
+      await jest.advanceTimersByTimeAsync(44999);
+      expect(settled).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      await expect(promise).resolves.toMatchObject({ status: 'running' });
+    });
 
     it('returns running when the stream does not finish within waitMs', async () => {
       const c = fakeClient({
@@ -649,6 +698,28 @@ describe('getReply', () => {
     expect(result).toMatchObject({ status: 'error', error: 'Rate limited' });
   });
 
+  it('reports a saved reply with no text and no error part as an error, like the final frame', async () => {
+    const c = fakeClient({
+      routes: {
+        'GET /api/agents/chat/status/c1': { active: false },
+        'GET /api/messages/c1': [
+          { messageId: 'u1', isCreatedByUser: true, text: 'q' },
+          {
+            messageId: 'r1',
+            isCreatedByUser: false,
+            text: '',
+            content: [{ type: 'tool_call', tool_call: {} }],
+          },
+        ],
+      },
+    });
+    await expect(getReply(c, { conversation_id: 'c1' })).resolves.toEqual({
+      status: 'error',
+      conversation_id: 'c1',
+      error: 'The agent run ended without a reply.',
+    });
+  });
+
   it("names the conversation's agent when it is known", async () => {
     const c = fakeClient({
       routes: {
@@ -872,6 +943,42 @@ describe('approveAction', () => {
       }),
     ]);
     expect(result).toMatchObject({ status: 'done', reply: 'Filed.' });
+  });
+
+  describe('with fake timers', () => {
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    it('counts the settle time against the default 45 s wait', async () => {
+      const c = fakeClient({
+        routes: {
+          'GET /api/agents/chat/status/c1': flips(
+            2,
+            { active: true, status: 'running' },
+            paused(stratosAction()),
+          )(),
+          'GET /api/convos/c1': { conversationId: 'c1', agent_id: 'agent_1' },
+          [RESUME]: { status: 'resuming' },
+        },
+        streams: { [RESUME_STREAM_C1]: [HANG] },
+      });
+      let settled = false;
+      const promise = approveAction(c, {
+        conversation_id: 'c1',
+        action_id: 'act_1',
+        decision: 'approve',
+      }).then((r) => {
+        settled = true;
+        return r;
+      });
+      // Two 500 ms re-reads settle it; the stream then gets what is left of 45 s.
+      await jest.advanceTimersByTimeAsync(44999);
+      expect(statusReads(c)).toBe(3);
+      expect(settled).toBe(false);
+      await jest.advanceTimersByTimeAsync(1);
+      await expect(promise).resolves.toMatchObject({ status: 'running', conversation_id: 'c1' });
+      expect(jest.getTimerCount()).toBe(0);
+    });
   });
 
   it('a different action is action_expired at once, without waiting or posting resume', async () => {

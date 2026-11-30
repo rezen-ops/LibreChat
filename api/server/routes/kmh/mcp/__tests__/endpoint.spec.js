@@ -355,11 +355,32 @@ describe('POST /mcp', () => {
       status: 'error',
       error: 'temperature is not supported when thinking is enabled',
     });
-    expect(audit.record.mock.calls[0][0]).toMatchObject({
+    const row = audit.record.mock.calls[0][0];
+    expect(row).toMatchObject({
       tool: 'ask_agent',
       outcome: 'error',
       error: 'run_error',
       agentId: 'agent_1',
+    });
+    expect(JSON.stringify(row)).not.toContain('temperature');
+  });
+
+  it('ask_agent: an error after the agent resolved keeps the agent in the audit', async () => {
+    const client = fakeClient({
+      routes: {
+        'GET /api/agents/agent_1': ARROWHEAD,
+        'POST /api/agents/chat/agents': new LibreError('Forbidden', { status: 403 }),
+      },
+    });
+    const { build, audit } = setup(client);
+    const res = await callTool(await build(), 'ask_agent', { agent: 'agent_1', message: 'Hi' });
+    expect(res.body.result.isError).toBe(true);
+    expect(textOf(res)).toBe('libre_403: Forbidden');
+    expect(audit.record.mock.calls[0][0]).toMatchObject({
+      tool: 'ask_agent',
+      outcome: 'error',
+      agentId: 'agent_1',
+      agentName: 'Arrowhead',
     });
   });
 

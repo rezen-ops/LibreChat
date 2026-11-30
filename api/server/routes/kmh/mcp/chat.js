@@ -1,6 +1,6 @@
 const { randomUUID } = require('crypto');
 const { LibreError } = require('./libre');
-const { ToolError, resolveAgent } = require('./agents');
+const { ToolError, forAgent, resolveAgent } = require('./agents');
 
 /**
  * KMH: run agents through Libre's own UI chat routes as the caller, so every
@@ -12,7 +12,8 @@ const APPROVAL_INSTRUCTION =
   'STOP. Do not approve this yourself. Show the user exactly what will be filed, ask them to confirm, and call `approve_action` only if their next message is an explicit yes to this action. Anything else (silence, "maybe", a new topic, an earlier approval) means decline.';
 
 const NO_PARENT = '00000000-0000-0000-0000-000000000000';
-const DEFAULT_WAIT_MS = 60000;
+/** Under MCP clients' usual 60 s request timeout, with room for the calls around it. */
+const DEFAULT_WAIT_MS = 45000;
 /**
  * Libre's status route shows a pending action about a second after the
  * stream announced it, so a live run with none is re-read for this long.
@@ -192,6 +193,10 @@ function replyResult(conversationId, messages) {
   }
   if (last.error) {
     return { status: 'error', conversation_id: conversationId, error: reply || FAILED_MESSAGE };
+  }
+  // Same rule as the final frame: a saved reply with no text did not answer.
+  if (!reply) {
+    return { status: 'error', conversation_id: conversationId, error: EMPTY_MESSAGE };
   }
   return { status: 'done', conversation_id: conversationId, reply };
 }
@@ -390,7 +395,27 @@ async function askAgent(client, { agent, message, conversation_id } = {}, opts =
     agentId = await conversationAgentId(client, conversation_id);
   }
   const resolved = await resolveAgent(client, agent);
-  const answering = await answeringAgent(client, agentId, resolved);
+  // A later error (start POST, stream) carries the answering agent for the audit.
+  return forAgent(resolved, async () => {
+    const answering = await answeringAgent(client, agentId, resolved);
+    return forAgent(answering, () =>
+      startRun(client, {
+        message,
+        conversation_id,
+        parentMessageId,
+        agentId,
+        resolved,
+        answering,
+        waitMs,
+      }),
+    );
+  });
+}
+
+async function startRun(
+  client,
+  { message, conversation_id, parentMessageId, agentId, resolved, answering, waitMs },
+) {
   const started = await client.json('POST', '/api/agents/chat/agents', {
     body: {
       text: message,
@@ -474,6 +499,7 @@ async function getReply(client, args = {}, opts = {}) {
  */
 async function approveAction(client, { conversation_id, action_id, decision } = {}, opts = {}) {
   const { waitMs = DEFAULT_WAIT_MS } = opts;
+  const begun = Date.now();
   if (decision !== 'approve' && decision !== 'decline') {
     throw new ToolError('invalid_decision', 'decision must be "approve" or "decline".');
   }
@@ -511,7 +537,8 @@ async function approveAction(client, { conversation_id, action_id, decision } = 
     client,
     `/api/agents/chat/stream/${enc(conversation_id)}?resume=true&generationProtocolVersion=2`,
     conversation_id,
-    { waitMs, decidedActionId: action_id },
+    // The settle window and resume POST already spent part of the caller's wait.
+    { waitMs: Math.max(0, waitMs - (Date.now() - begun)), decidedActionId: action_id },
   );
   return withAgent(client, agentId, result);
 }
