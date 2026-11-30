@@ -1,7 +1,7 @@
 const crypto = require('crypto');
 const mime = require('mime');
 const { LibreError } = require('./libre');
-const { ToolError, agentRef, resolveAgent } = require('./agents');
+const { ToolError, agentRef, forAgent, resolveAgent } = require('./agents');
 
 /**
  * KMH: an agent's knowledge files (tool_resource 'file_search'), through
@@ -40,7 +40,7 @@ async function knowledgeFiles(client, agent) {
 
 async function listAgentFiles(client, ref) {
   const agent = await resolveAgent(client, ref);
-  const files = await knowledgeFiles(client, agent);
+  const files = await forAgent(agent, () => knowledgeFiles(client, agent));
   return {
     agent: agentRef(agent),
     files: files.map(({ file_id, filename, bytes }) => ({ file_id, filename, bytes })),
@@ -107,6 +107,10 @@ async function addAgentFile(client, ref, { filename, text, base64 } = {}) {
   }
   const type = mimeTypeOf(filename, base64 === undefined);
   const agent = await resolveAgent(client, ref);
+  return forAgent(agent, () => upload(client, agent, { filename, bytes, type }));
+}
+
+async function upload(client, agent, { filename, bytes, type }) {
   const fileId = crypto.randomUUID();
   const form = new FormData();
   form.append('endpoint', 'agents');
@@ -125,6 +129,10 @@ async function addAgentFile(client, ref, { filename, text, base64 } = {}) {
 async function removeAgentFile(client, ref, file) {
   const wanted = String(file ?? '').trim();
   const agent = await resolveAgent(client, ref);
+  return forAgent(agent, () => detach(client, agent, wanted));
+}
+
+async function detach(client, agent, wanted) {
   const files = await knowledgeFiles(client, agent);
   let matches = files.filter((f) => f.file_id === wanted);
   if (matches.length === 0) {

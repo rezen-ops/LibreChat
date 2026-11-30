@@ -24,6 +24,7 @@ const { TOOLS } = require('./tools');
 const AUDIT_COLLECTION = 'kmh_mcp_audit';
 const BODY_LIMIT = '15mb';
 const RUN_ERROR = 'run_error';
+const AGENT_ID = /^agent_/;
 /** Tools that take `shared`, which only a role with the share power may set. */
 const SHARED_FIELD_TOOLS = new Set(['create_agent', 'update_agent']);
 
@@ -42,15 +43,20 @@ function errorText(err) {
 }
 
 /**
- * Agent id/name for the audit row, from the agent the call resolved. Only
- * when nothing resolved is the caller's raw ref kept, and only as a name.
+ * Agent id/name for the audit row, from the agent the call resolved. When
+ * nothing resolved, the caller's raw ref is kept: an `agent` argument shaped
+ * like an id (as resolveAgent reads it) as the id, anything else as a name.
  */
 function agentOf(tool, args, result) {
   const named = result?.agent ?? result?.deleted ?? (tool.name === 'get_agent' ? result : null);
   if (named?.id) {
     return { agentId: named.id, agentName: named.name ?? null };
   }
-  return { agentId: null, agentName: tool.agentRef?.(args) ?? null };
+  const ref = tool.agentRef?.(args) ?? null;
+  if (typeof ref === 'string' && ref === args.agent && AGENT_ID.test(ref.trim())) {
+    return { agentId: ref.trim(), agentName: null };
+  }
+  return { agentId: null, agentName: ref };
 }
 
 /** Sizes and ids only: never message, reply or file text. */

@@ -67,7 +67,12 @@ function fakeClient({ routes = {}, streams = {} } = {}) {
       }
       return hit;
     }),
-    form: jest.fn(async () => routes.FORM),
+    form: jest.fn(async () => {
+      if (routes.FORM instanceof Error) {
+        throw routes.FORM;
+      }
+      return routes.FORM;
+    }),
     listAll: jest.fn(async () => routes.LIST ?? []),
     stream: jest.fn((path) =>
       (async function* () {
@@ -515,13 +520,63 @@ describe('POST /mcp', () => {
       });
     });
 
-    it('an unresolved agent-looking ref is audited as a name, never as an id', async () => {
+    it('an unresolved ref shaped like an agent id is audited as the id', async () => {
       const { build, audit } = setup(fakeClient());
       await callTool(await build(), 'get_agent', { agent: 'agent_nope' });
       expect(audit.record.mock.calls[0][0]).toMatchObject({
         outcome: 'error',
+        agentId: 'agent_nope',
+        agentName: null,
+      });
+    });
+
+    it.each([
+      ['by id', 'agent_TdR5', { agentId: 'agent_TdR5', agentName: null }],
+      ['by name', 'KMH Template', { agentId: null, agentName: 'KMH Template' }],
+    ])('a denied call %s records the ref in the matching field', async (_by, ref, want) => {
+      const { build, audit, client } = setup();
+      const res = await callTool(await build(), 'get_agent', { agent: ref }, 'key-other');
+      expect(res.body.result.isError).toBe(true);
+      expect(client.json).not.toHaveBeenCalled();
+      expect(audit.record.mock.calls[0][0]).toMatchObject({ outcome: 'denied', ...want });
+    });
+
+    it('a denied create_agent keeps its new name as a name, even when it looks like an id', async () => {
+      const { build, audit } = setup();
+      await callTool(await build(), 'create_agent', { name: 'agent_lookalike' }, 'key-other');
+      expect(audit.record.mock.calls[0][0]).toMatchObject({
+        outcome: 'denied',
         agentId: null,
-        agentName: 'agent_nope',
+        agentName: 'agent_lookalike',
+      });
+    });
+
+    const forbidden = () => new LibreError('Forbidden', { status: 403 });
+    it.each([
+      ['update_agent', { description: 'new' }, { 'PATCH /api/agents/agent_1': forbidden() }],
+      ['add_agent_file', { filename: 'n.txt', text: 'hi' }, { FORM: forbidden() }],
+      ['share_agent', { shared: false }, { 'PUT /api/permissions/agent/m1': forbidden() }],
+      ['remove_agent_file', { file: 'a.txt' }, { 'DELETE /api/files': forbidden() }],
+      ['list_agent_files', {}, { 'GET /api/files/agent/agent_1': forbidden() }],
+      [
+        'delete_agent',
+        { confirm_name: 'Arrowhead' },
+        { 'DELETE /api/agents/agent_1': forbidden() },
+      ],
+      [
+        'get_agent',
+        {},
+        { 'GET /api/agents/agent_1/expanded': new LibreError('boom', { status: 500 }) },
+      ],
+    ])('%s: an error after the agent resolved keeps the agent', async (tool, args, failing) => {
+      const { build, audit } = setup(fakeClient({ routes: { ...routes, ...failing } }));
+      const res = await callTool(await build(), tool, { agent: 'Arrowhead', ...args }, 'key-admin');
+      expect(res.body.result.isError).toBe(true);
+      expect(audit.record.mock.calls[0][0]).toMatchObject({
+        tool,
+        outcome: 'error',
+        agentId: 'agent_1',
+        agentName: 'Arrowhead',
       });
     });
   });

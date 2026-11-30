@@ -34,6 +34,21 @@ function agentRef(agent, name = agent.name) {
   return { id: agent.id, name: name ?? null };
 }
 
+/**
+ * Runs `fn` for an agent already resolved: an error it throws carries that
+ * agent (unless it names one already), so the audit row keeps it.
+ */
+async function forAgent(agent, fn) {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof Error && !err.agent) {
+      err.agent = agentRef(agent);
+    }
+    throw err;
+  }
+}
+
 function ownerOf(agent) {
   return agent.owner_contact?.name ?? agent.author ?? 'unknown owner';
 }
@@ -152,6 +167,10 @@ async function isShared(client, mongoId) {
 
 async function getAgent(client, ref) {
   const found = await resolveAgent(client, ref);
+  return forAgent(found, () => readAgent(client, found));
+}
+
+async function readAgent(client, found) {
   const path = `/api/agents/${encodeURIComponent(found.id)}`;
   let agent;
   try {
@@ -313,6 +332,10 @@ async function mongoIdOf(client, agent) {
  */
 async function shareAgent(client, ref, shared) {
   const agent = typeof ref === 'object' ? ref : await resolveAgent(client, ref);
+  return forAgent(agent, () => setShared(client, agent, shared));
+}
+
+async function setShared(client, agent, shared) {
   const mongoId = await mongoIdOf(client, agent);
   const held = await roleGrants(client, mongoId);
   const needsGrant = (role) => !held?.has(role);
@@ -453,6 +476,10 @@ async function createAgent(client, input) {
 
 async function updateAgent(client, ref, input = {}) {
   const found = await resolveAgent(client, ref);
+  return forAgent(found, () => applyUpdate(client, found, input));
+}
+
+async function applyUpdate(client, found, input) {
   const dropped = [];
   const touchesServers = ['mcp_servers', 'add_mcp_servers', 'remove_mcp_servers'].some(
     (k) => input[k] !== undefined,
@@ -576,7 +603,7 @@ async function deleteAgent(client, ref, confirmName) {
     err.agent = agentRef(agent);
     throw err;
   }
-  await client.json('DELETE', agentPath(agent.id));
+  await forAgent(agent, () => client.json('DELETE', agentPath(agent.id)));
   return { deleted: { id: agent.id, name: agent.name } };
 }
 
@@ -584,6 +611,7 @@ module.exports = {
   MCP_CATALOGUE_TIMEOUT_MS,
   ToolError,
   agentRef,
+  forAgent,
   resolveAgent,
   listAgents,
   getAgent,
