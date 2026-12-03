@@ -1,3 +1,4 @@
+import { logger } from '@librechat/data-schemas';
 import {
   FileSources,
   VisionModes,
@@ -150,7 +151,20 @@ export async function encodeAndFormatImages(
       promises.push(entry);
       continue;
     }
-    promises.push(preparePayload(req, file));
+    promises.push(
+      Promise.resolve(preparePayload(req, file)).catch((error: unknown): ImageEntry => {
+        /**
+         * KMH: a local image whose file is gone (wiped by a redeploy before
+         * images were on the volume) used to fail the whole turn with ENOENT,
+         * so the chat could never continue. Leave that one image out instead.
+         */
+        if ((error as { code?: string } | null)?.code === 'ENOENT') {
+          logger.warn(`[encodeAndFormatImages] image file missing, skipped: ${file.file_id}`);
+          return [file, null];
+        }
+        throw error;
+      }),
+    );
   }
 
   const detail = params.imageDetail ?? req.body.imageDetail ?? ImageDetail.auto;

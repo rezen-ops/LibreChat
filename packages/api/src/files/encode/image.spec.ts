@@ -143,6 +143,39 @@ describe('encodeAndFormatImages', () => {
     },
   );
 
+  it('skips a local image whose file is gone, keeping the rest of the turn', async () => {
+    const missing = Object.assign(new Error('ENOENT: no such file or directory'), {
+      code: 'ENOENT',
+    });
+    prepareImagePayload
+      .mockImplementationOnce(async () => {
+        throw missing;
+      })
+      .mockImplementationOnce(async (_req, image) => [image, content]);
+    const result = await encodeAndFormatImages(
+      makeReq(),
+      [
+        { ...file, file_id: 'gone', source: FileSources.local },
+        { ...file, file_id: 'here', source: FileSources.local },
+      ],
+      {},
+      deps,
+    );
+    expect(result.image_urls).toEqual([
+      { type: 'image_url', image_url: { url: dataUrl, detail: 'auto' } },
+    ]);
+    expect(result.files.map((f) => f.file_id)).toEqual(['gone', 'here']);
+  });
+
+  it('still fails the turn on other local read errors', async () => {
+    prepareImagePayload.mockRejectedValueOnce(
+      Object.assign(new Error('EACCES'), { code: 'EACCES' }),
+    );
+    await expect(
+      encodeAndFormatImages(makeReq(), [{ ...file, source: FileSources.local }], {}, deps),
+    ).rejects.toThrow('EACCES');
+  });
+
   it('keeps legacy external URLs for endpoints that accept them', async () => {
     prepareImagePayload.mockImplementation(async (_req, image) => [image, file.filepath]);
     const result = await encodeAndFormatImages(
