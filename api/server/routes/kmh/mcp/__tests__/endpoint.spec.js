@@ -21,7 +21,7 @@ const UA = 'claude-code/2.0';
 
 const USERS = {
   'key-user': { _id: 'u-user', email: 'user@kmh.test', role: 'USER' },
-  'key-admin': { _id: 'u-admin', email: 'admin@kmh.test', role: 'ADMIN' },
+  'key-admin': { _id: 'u-admin', email: 'admin@kmh.test', role: 'ADMIN', name: 'Ada Admin' },
   'key-ecom': { _id: 'u-ecom', email: 'ecom@kmh.test', role: 'ECOMMERCE' },
   'key-other': { _id: 'u-other', email: 'other@kmh.test', role: 'GUEST' },
 };
@@ -175,7 +175,7 @@ beforeEach(() => {
 });
 
 describe('POST /mcp', () => {
-  it('lists the 15 tools, with the AI-facing descriptions', async () => {
+  it('lists the 16 tools, with the AI-facing descriptions', async () => {
     const { build } = setup();
     const res = await rpc(await build(), { jsonrpc: '2.0', id: 1, method: 'tools/list' });
     expect(res.status).toBe(200);
@@ -193,6 +193,34 @@ describe('POST /mcp', () => {
     expect(byName.approve_action.inputSchema.required.sort()).toEqual(
       ['action_id', 'conversation_id', 'decision'].sort(),
     );
+  });
+
+  it('whoami tells an admin they are one, from the roles file, without calling Libre', async () => {
+    const { build, audit, client } = setup();
+    const res = await callTool(await build(), 'whoami', {}, 'key-admin');
+    expect(res.body.result.isError).toBeUndefined();
+    const me = JSON.parse(textOf(res));
+    expect(me).toMatchObject({
+      name: 'Ada Admin',
+      email: 'admin@kmh.test',
+      role: 'ADMIN',
+      admin: true,
+    });
+    expect(me.can_use).toContain('delete_agent');
+    expect(me.cannot_use).toEqual([]);
+    expect(client.json).not.toHaveBeenCalled();
+    expect(audit.record.mock.calls[0][0]).toMatchObject({
+      tool: 'whoami',
+      outcome: 'ok',
+      role: 'ADMIN',
+    });
+  });
+
+  it('whoami tells a team member they cannot delete', async () => {
+    const { build } = setup();
+    const me = JSON.parse(textOf(await callTool(await build(), 'whoami', {})));
+    expect(me).toMatchObject({ role: 'USER', admin: false, cannot_use: ['delete_agent'] });
+    expect(me.can_use).toContain('create_agent');
   });
 
   it('denies a tool the role lacks, audits it, and never calls Libre', async () => {

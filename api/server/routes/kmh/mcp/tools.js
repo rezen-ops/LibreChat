@@ -12,6 +12,7 @@ const {
 } = require('./agents');
 const { listAgentFiles, addAgentFile, removeAgentFile } = require('./files');
 const { askAgent, getReply, approveAction } = require('./chat');
+const { TOOL_POWER, can } = require('./roles');
 
 /**
  * KMH: the team MCP's tools. Each one is a thin call into the modules above;
@@ -36,7 +37,27 @@ const editable = {
   model: z.string().optional().describe('A model spec name from list_models.'),
 };
 
+/** Who is calling and what their role allows, from the same roles file the checks use. */
+function whoami(user, roles) {
+  const tools = Object.keys(TOOL_POWER);
+  return {
+    name: user.name || user.username || null,
+    email: user.email ?? null,
+    role: user.role ?? null,
+    admin: user.role === 'ADMIN',
+    can_use: tools.filter((t) => can(roles, user.role, t)),
+    cannot_use: tools.filter((t) => !can(roles, user.role, t)),
+  };
+}
+
 const TOOLS = [
+  {
+    name: 'whoami',
+    description:
+      "Shows who is signed in through this connection: name, email, Libre role (admin: true for ADMIN) and which of these tools that role can and can't use. Call this before telling the user what they can or can't do; never guess their role. Changes nothing.",
+    inputSchema: {},
+    handler: async (_args, { user, roles }) => whoami(user, roles),
+  },
   {
     name: 'list_agents',
     description:

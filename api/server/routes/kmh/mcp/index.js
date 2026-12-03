@@ -174,7 +174,7 @@ function buildServer({ roles, audit, ctx, label }) {
 
         let result;
         try {
-          result = await tool.handler(input, ctx);
+          result = await tool.handler(input, { ...ctx, roles });
         } catch (err) {
           if (!(err instanceof ToolError) && !(err instanceof LibreError)) {
             logger.error(`[kmh-mcp] ${tool.name} failed`, err);

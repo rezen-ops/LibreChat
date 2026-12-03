@@ -22,6 +22,7 @@ const POWERS = Object.freeze([
 
 /** Each MCP tool needs exactly one power. */
 const TOOL_POWER = Object.freeze({
+  whoami: 'read',
   list_agents: 'read',
   get_agent: 'read',
   list_agent_files: 'read',
