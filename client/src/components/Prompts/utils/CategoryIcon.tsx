@@ -13,6 +13,19 @@ import {
   Users as UsersIcon,
   Beaker as BeakerIcon,
   Settings as SettingsIcon,
+  Tag,
+  Target,
+  Repeat,
+  Wrench,
+  Rocket,
+  Palette,
+  BookOpen,
+  Workflow,
+  Megaphone,
+  Smartphone,
+  Headphones,
+  ClipboardList,
+  MessageSquare,
 } from 'lucide-react';
 import { cn } from '~/utils';
 
@@ -32,6 +45,24 @@ const categoryIconMap: Record<string, React.ElementType> = {
   it: TerminalSquareIcon,
   sales: LineChartIcon,
   aftersales: SettingsIcon,
+  // KMH categories (packages/data-schemas/src/methods/categories.ts)
+  client_communication: MessageSquare,
+  strategic_planning: Target,
+  enhanced_strategic_workflow_prompts: Workflow,
+  lifecycle_analysis: Repeat,
+  rip_analysis: LineChartIcon,
+  campaign_tools: Megaphone,
+  bfcm: Tag,
+  sms_specific_prompts: Smartphone,
+  essential_copywriting_prompts: PenLineIcon,
+  essential_training_for_writing_copy: GraduationCapIcon,
+  copy_design: Palette,
+  onboarding: Rocket,
+  kmh_sop_agent: ClipboardList,
+  kmh_training_agent: BookOpen,
+  kmh_internal_tools: Wrench,
+  'customer-support': Headphones,
+  imported: BoxIcon,
 };
 
 const categoryColorMap: Record<string, string> = {
@@ -50,6 +81,23 @@ const categoryColorMap: Record<string, string> = {
   it: 'text-series-5',
   sales: 'text-series-2',
   aftersales: 'text-series-4',
+  client_communication: 'text-series-4',
+  strategic_planning: 'text-series-2',
+  enhanced_strategic_workflow_prompts: 'text-series-2',
+  lifecycle_analysis: 'text-series-5',
+  rip_analysis: 'text-series-2',
+  campaign_tools: 'text-series-6',
+  bfcm: 'text-series-7',
+  sms_specific_prompts: 'text-series-5',
+  essential_copywriting_prompts: 'text-series-6',
+  essential_training_for_writing_copy: 'text-series-1',
+  copy_design: 'text-series-6',
+  onboarding: 'text-series-4',
+  kmh_sop_agent: 'text-series-1',
+  kmh_training_agent: 'text-series-1',
+  kmh_internal_tools: 'text-series-5',
+  'customer-support': 'text-series-7',
+  imported: 'text-series-1',
 };
 
 export default function CategoryIcon({
