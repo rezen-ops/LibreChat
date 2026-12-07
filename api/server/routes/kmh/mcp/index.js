@@ -120,6 +120,53 @@ function clientLabel(req) {
   };
 }
 
+/**
+ * connect_brand's Libre side (brands.js): create a DB MCP server as the caller,
+ * the way POST /api/mcp/servers does but keeping serverInstructions and
+ * timeouts, then grant the team and admins view. Required lazily: these pull
+ * in the MCP registry, which only exists once the app has booted.
+ */
+function brandDeps(req) {
+  return {
+    fetch: globalThis.fetch,
+    env: process.env,
+    addServer: async (config) => {
+      const { randomUUID } = require('crypto');
+      const { MCPConnection, normalizeServerName } = require('@librechat/api');
+      const { resolveMcpConfigNames } = require('~/server/services/MCP');
+      const { getMCPServersRegistry } = require('~/config');
+      const names = await resolveMcpConfigNames(req);
+      const reserved = [...new Set([...names, ...names.map(normalizeServerName)])];
+      const placeholder = `temp_server_${randomUUID()}`;
+      try {
+        return await getMCPServersRegistry().addServer(
+          placeholder,
+          config,
+          'DB',
+          req.user.id,
+          reserved,
+        );
+      } finally {
+        MCPConnection.clearCooldown(placeholder);
+      }
+    },
+    shareWithTeam: async (dbId) => {
+      const { grantPermission } = require('~/server/services/PermissionService');
+      const { PrincipalType, ResourceType, AccessRoleIds } = require('librechat-data-provider');
+      for (const role of ['USER', 'ADMIN']) {
+        await grantPermission({
+          principalType: PrincipalType.ROLE,
+          principalId: role,
+          resourceType: ResourceType.MCPSERVER,
+          resourceId: dbId,
+          accessRoleId: AccessRoleIds.MCPSERVER_VIEWER,
+          grantedBy: req.user.id,
+        });
+      }
+    },
+  };
+}
+
 function buildServer({ roles, audit, ctx, label }) {
   const server = new McpServer({ name: 'kmh-libre', version: '1.0.0' });
   const { user } = ctx;
@@ -314,6 +361,7 @@ async function initialize({
           blockedSkillIds,
         },
         via: null,
+        brandDeps: brandDeps(req),
       };
       const server = buildServer({ roles, audit, ctx, label: clientLabel(req) });
       const transport = new StreamableHTTPServerTransport({

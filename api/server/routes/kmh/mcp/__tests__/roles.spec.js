@@ -7,15 +7,17 @@ const shipped = path.resolve(__dirname, '../../../../../../kmh/config/mcp-roles.
 describe('KMH MCP roles', () => {
   const roles = parseRoles(fs.readFileSync(shipped, 'utf8'));
 
-  it('ships ADMIN with 7 powers including delete, USER with 6 and no delete', () => {
-    expect(roles.get('ADMIN').size).toBe(7);
+  it('ships ADMIN with 8 powers including delete and servers, USER with 6 and neither', () => {
+    expect(roles.get('ADMIN').size).toBe(8);
     expect(roles.get('ADMIN').has('delete')).toBe(true);
+    expect(roles.get('ADMIN').has('servers')).toBe(true);
+    expect(roles.get('USER').has('servers')).toBe(false);
     expect(roles.get('USER').size).toBe(6);
     expect(roles.get('USER').has('delete')).toBe(false);
   });
 
   it('loadRoles reads the shipped file by default', () => {
-    expect(loadRoles().get('ADMIN').size).toBe(7);
+    expect(loadRoles().get('ADMIN').size).toBe(8);
   });
 
   it('denies by default', () => {

@@ -17,6 +17,7 @@ const POWERS = Object.freeze([
   'files',
   'share',
   'delete',
+  'servers',
   'act_as',
 ]);
 
@@ -38,6 +39,7 @@ const TOOL_POWER = Object.freeze({
   remove_agent_file: 'files',
   share_agent: 'share',
   delete_agent: 'delete',
+  connect_brand: 'servers',
 });
 
 /** In the production image the repo root is /app. */

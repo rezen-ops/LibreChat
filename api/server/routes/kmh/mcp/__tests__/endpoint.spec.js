@@ -34,7 +34,7 @@ const ROLES = {
 };
 
 const roles = parseRoles(
-  'ADMIN: [read, ask, create, update, files, share, delete]\nUSER: [read, ask, create, update, files, share]\n',
+  'ADMIN: [read, ask, create, update, files, share, delete, servers]\nUSER: [read, ask, create, update, files, share]\n',
 );
 
 const stratosAction = {
@@ -175,7 +175,7 @@ beforeEach(() => {
 });
 
 describe('POST /mcp', () => {
-  it('lists the 16 tools, with the AI-facing descriptions', async () => {
+  it('lists the 17 tools, with the AI-facing descriptions', async () => {
     const { build } = setup();
     const res = await rpc(await build(), { jsonrpc: '2.0', id: 1, method: 'tools/list' });
     expect(res.status).toBe(200);
@@ -219,7 +219,11 @@ describe('POST /mcp', () => {
   it('whoami tells a team member they cannot delete', async () => {
     const { build } = setup();
     const me = JSON.parse(textOf(await callTool(await build(), 'whoami', {})));
-    expect(me).toMatchObject({ role: 'USER', admin: false, cannot_use: ['delete_agent'] });
+    expect(me).toMatchObject({
+      role: 'USER',
+      admin: false,
+      cannot_use: ['delete_agent', 'connect_brand'],
+    });
     expect(me.can_use).toContain('create_agent');
   });
 

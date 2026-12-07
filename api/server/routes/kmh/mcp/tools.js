@@ -12,6 +12,7 @@ const {
 } = require('./agents');
 const { listAgentFiles, addAgentFile, removeAgentFile } = require('./files');
 const { askAgent, getReply, approveAction } = require('./chat');
+const { connectBrand } = require('./brands');
 const { TOOL_POWER, can } = require('./roles');
 
 /**
@@ -211,6 +212,32 @@ const TOOLS = [
     inputSchema: { agent, shared: z.boolean() },
     agentRef: byAgent,
     handler: async (args, { client }) => shareAgent(client, args.agent, args.shared),
+  },
+  {
+    name: 'connect_brand',
+    description:
+      "Connects a brand's Klaviyo and/or Stratos to Libre: registers it with the KMH Klaviyo and Stratos services, creates the MCP servers klaviyo-<brand> (read-only Klaviyo data) and stratos-<brand> (draft campaigns), shares them with the KMH team, and attaches them to `agent` if given. Admins only. A server that already exists is left as it is. The Klaviyo key is sent to the Klaviyo service only; it is not stored in Libre or shown back. The Stratos brand must already exist in Stratos.",
+    inputSchema: {
+      brand: z
+        .string()
+        .min(1)
+        .describe('The brand name, e.g. "Wipertech". The servers are named after it.'),
+      slug: z
+        .string()
+        .optional()
+        .describe('Only if the server names should differ from the brand name, e.g. "8sheep".'),
+      klaviyo_private_key: z
+        .string()
+        .optional()
+        .describe("The brand's Klaviyo private API key (pk_...). Needed for klaviyo-<brand>."),
+      stratos_brand: z
+        .string()
+        .optional()
+        .describe('The Stratos brand id or the brand page URL. Needed for stratos-<brand>.'),
+      agent: agent.optional().describe('An agent to attach the servers to (its id or exact name).'),
+    },
+    agentRef: (args) => args.agent,
+    handler: async (args, { client, brandDeps }) => connectBrand(client, args, brandDeps),
   },
   {
     name: 'delete_agent',
