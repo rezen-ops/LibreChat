@@ -175,7 +175,7 @@ beforeEach(() => {
 });
 
 describe('POST /mcp', () => {
-  it('lists the 18 tools, with the AI-facing descriptions', async () => {
+  it('lists the 19 tools, with the AI-facing descriptions', async () => {
     const { build } = setup();
     const res = await rpc(await build(), { jsonrpc: '2.0', id: 1, method: 'tools/list' });
     expect(res.status).toBe(200);
@@ -222,7 +222,7 @@ describe('POST /mcp', () => {
     expect(me).toMatchObject({
       role: 'USER',
       admin: false,
-      cannot_use: ['delete_agent', 'connect_brand', 'disconnect_brand'],
+      cannot_use: ['delete_agent', 'onboard_brand', 'connect_brand', 'disconnect_brand'],
     });
     expect(me.can_use).toContain('create_agent');
   });

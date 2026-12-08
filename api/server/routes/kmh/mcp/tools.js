@@ -13,6 +13,7 @@ const {
 const { listAgentFiles, addAgentFile, removeAgentFile } = require('./files');
 const { askAgent, getReply, approveAction } = require('./chat');
 const { connectBrand, disconnectBrand } = require('./brands');
+const { onboardBrand } = require('./onboard');
 const { TOOL_POWER, can } = require('./roles');
 
 /**
@@ -218,6 +219,56 @@ const TOOLS = [
     inputSchema: { agent, shared: z.boolean() },
     agentRef: byAgent,
     handler: async (args, { client }) => shareAgent(client, args.agent, args.shared),
+  },
+  {
+    name: 'onboard_brand',
+    description:
+      'Onboards a new brand in ONE call: copies KMH Template as "EmotiCopy | <brand>" (full EmotiCopy instructions + the 69 shared playbook files), adds the brand\'s training file, fills the BRAND block (brand, brand docs, archetype, market), sets crew and AM, connects the brand\'s Klaviyo and Stratos and attaches them, shares it with the team, then checks every part and returns ready: true or what is missing. Use this for a new brand instead of the separate tools. Safe to call again with the same inputs: it reuses what exists and finishes the rest. Admins only. The Stratos brand must already exist in Stratos. The Klaviyo key goes to the Klaviyo service only and is never stored or shown back.',
+    inputSchema: {
+      brand: z
+        .string()
+        .min(1)
+        .describe('The brand name, e.g. "Wipertech". The agent is named "EmotiCopy | <brand>".'),
+      training_text: z
+        .string()
+        .optional()
+        .describe(
+          "The brand's training file content as text (Markdown). Give this or training_base64.",
+        ),
+      training_base64: z
+        .string()
+        .optional()
+        .describe('The training file as base64, for PDF or Word files.'),
+      training_filename: z
+        .string()
+        .optional()
+        .describe('Defaults to <brand>-training.md, e.g. wipertech-training.md.'),
+      archetype: z
+        .string()
+        .min(1)
+        .describe('The archetype from Stratos, e.g. "High AOV / Low Frequency".'),
+      market: z
+        .string()
+        .min(1)
+        .describe('Market and English variant, e.g. "Australian English (AU and NZ stores)".'),
+      crew: z
+        .string()
+        .optional()
+        .describe('The crew, e.g. "kaizen-crew-4". Becomes the agent category.'),
+      am: z.string().optional().describe('The account manager, e.g. "Claire".'),
+      klaviyo_private_key: z
+        .string()
+        .optional()
+        .describe("The brand's Klaviyo private API key (pk_...)."),
+      stratos_brand: z.string().optional().describe('The Stratos brand id or the brand page URL.'),
+      slug: z
+        .string()
+        .optional()
+        .describe('Only if server names should differ from the brand name, e.g. "8sheep".'),
+    },
+    agentRef: (args) => (args.brand ? `EmotiCopy | ${String(args.brand).trim()}` : undefined),
+    handler: async (args, { client, brandDeps, playbook }) =>
+      onboardBrand(client, args, { brand: brandDeps, playbook }),
   },
   {
     name: 'connect_brand',

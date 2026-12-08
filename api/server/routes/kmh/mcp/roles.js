@@ -39,6 +39,7 @@ const TOOL_POWER = Object.freeze({
   remove_agent_file: 'files',
   share_agent: 'share',
   delete_agent: 'delete',
+  onboard_brand: 'servers',
   connect_brand: 'servers',
   disconnect_brand: 'servers',
 });
