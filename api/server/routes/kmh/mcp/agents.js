@@ -665,6 +665,39 @@ async function updateAgent(client, ref, input = {}) {
   return forAgent(found, () => applyUpdate(client, found, input));
 }
 
+/**
+ * Exact find-and-replace on the instructions, so a long playbook (EmotiCopy's
+ * is ~21k characters) can have its BRAND block filled without the caller
+ * resending, and possibly mangling, the rest. Each find must occur exactly
+ * once; nothing changes unless every edit applies.
+ */
+function editInstructions(text, edits) {
+  let out = text;
+  for (const { find, replace } of edits) {
+    if (typeof find !== 'string' || find === '' || typeof replace !== 'string') {
+      throw new ToolError(
+        'invalid_input',
+        'Each instructions edit needs a non-empty find and a replace.',
+      );
+    }
+    const first = out.indexOf(find);
+    if (first === -1) {
+      throw new ToolError(
+        'edit_not_found',
+        `Not in the instructions: "${find.slice(0, 80)}". Nothing was changed.`,
+      );
+    }
+    if (out.indexOf(find, first + 1) !== -1) {
+      throw new ToolError(
+        'edit_ambiguous',
+        `Appears more than once in the instructions: "${find.slice(0, 80)}". Include more of the line. Nothing was changed.`,
+      );
+    }
+    out = out.slice(0, first) + replace + out.slice(first + find.length);
+  }
+  return out;
+}
+
 async function applyUpdate(client, found, input) {
   const dropped = [];
   const touchesServers = ['mcp_servers', 'add_mcp_servers', 'remove_mcp_servers'].some(
@@ -683,6 +716,12 @@ async function applyUpdate(client, found, input) {
     if (input[f] !== undefined) {
       patch[f] = input[f];
     }
+  }
+  if (input.instructions_edits?.length) {
+    if (input.instructions !== undefined) {
+      throw new ToolError('invalid_input', 'Send instructions or instructions_edits, not both.');
+    }
+    patch.instructions = editInstructions(cur.instructions ?? '', input.instructions_edits);
   }
   if (input.model) {
     Object.assign(patch, await resolveModel(client, input.model));

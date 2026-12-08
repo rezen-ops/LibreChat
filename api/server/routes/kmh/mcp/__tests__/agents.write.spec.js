@@ -443,6 +443,68 @@ describe('updateAgent', () => {
     );
   };
 
+  describe('instructions_edits', () => {
+    const BLOCK =
+      '# EmotiCopy\n- Brand: <BRAND NAME>\n- Brand docs: <brand>-training.md\nRest of a long playbook.';
+    const withBlock = () =>
+      fakeClient(
+        {
+          ...baseRoutes,
+          ...shareRoutes,
+          'GET /api/permissions/agent/mongo1': { principals: [{ type: 'role', id: 'USER' }] },
+          'GET /api/agents/agent_1': current({ instructions: BLOCK }),
+          'PATCH /api/agents/agent_1': {},
+          'GET /api/agents/agent_1/expanded': () => current({ instructions: BLOCK }),
+        },
+        { '/api/skills': skills },
+      );
+
+    it('fills the BRAND block without resending the rest', async () => {
+      const c = withBlock();
+      await updateAgent(c, 'agent_1', {
+        instructions_edits: [
+          { find: '- Brand: <BRAND NAME>', replace: '- Brand: Wipertech' },
+          {
+            find: '- Brand docs: <brand>-training.md',
+            replace: '- Brand docs: wipertech-training.md',
+          },
+        ],
+      });
+      expect(c.sent['PATCH /api/agents/agent_1'].instructions).toBe(
+        '# EmotiCopy\n- Brand: Wipertech\n- Brand docs: wipertech-training.md\nRest of a long playbook.',
+      );
+    });
+
+    it('changes nothing when one edit does not match', async () => {
+      const c = withBlock();
+      await expect(
+        updateAgent(c, 'agent_1', {
+          instructions_edits: [
+            { find: '- Brand: <BRAND NAME>', replace: '- Brand: Wipertech' },
+            { find: '- Archetype: nope', replace: 'x' },
+          ],
+        }),
+      ).rejects.toMatchObject({ code: 'edit_not_found' });
+      expect(c.sent['PATCH /api/agents/agent_1']).toBeUndefined();
+    });
+
+    it('refuses a find that appears twice', async () => {
+      const c = withBlock();
+      await expect(
+        updateAgent(c, 'agent_1', { instructions_edits: [{ find: '- Brand', replace: 'x' }] }),
+      ).rejects.toMatchObject({ code: 'edit_ambiguous' });
+    });
+
+    it('refuses instructions and instructions_edits together', async () => {
+      await expect(
+        updateAgent(withBlock(), 'agent_1', {
+          instructions: 'all new',
+          instructions_edits: [{ find: '- Brand: <BRAND NAME>', replace: 'x' }],
+        }),
+      ).rejects.toMatchObject({ code: 'invalid_input' });
+    });
+  });
+
   it('skips the MCP catalogue when no server fields are given', async () => {
     const c = setup(() => ({ name: 'Arrowhead Co' }));
     await updateAgent(c, 'agent_1', { name: 'Arrowhead Co' });

@@ -169,6 +169,12 @@ const TOOLS = [
       agent,
       name: z.string().min(1).optional().describe('A new name.'),
       ...editable,
+      instructions_edits: z
+        .array(z.object({ find: z.string().min(1), replace: z.string() }))
+        .optional()
+        .describe(
+          'Exact find-and-replace edits to the instructions, instead of resending them whole. Use this to fill the BRAND block of a new EmotiCopy agent, e.g. find "- Brand: <BRAND NAME>" replace "- Brand: Wipertech". Each find must appear exactly once; nothing changes unless all apply.',
+        ),
       skills: names('Replace all skills with these names.'),
       add_skills: names('Skill names to add.'),
       remove_skills: names('Skill names to remove.'),
