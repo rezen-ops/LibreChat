@@ -126,6 +126,57 @@ function clientLabel(req) {
  * timeouts, then grant the team and admins view. Required lazily: these pull
  * in the MCP registry, which only exists once the app has booted.
  */
+/** The agent new EmotiCopy brand agents are copied from; its files are the shared playbook. */
+const TEMPLATE_NAME = 'KMH Template';
+
+/**
+ * create_agent's copy (agents.js): link the source's shared playbook files to
+ * the new agent. Libre's own agent routes drop links to files the caller did
+ * not upload, and the playbook was uploaded once by an admin, so a team member
+ * copying an agent got none of it and re-uploaded 69 files. Only files that
+ * are also on KMH Template are linked, so a copy can never pick up another
+ * brand's training file or anything else outside the shared set.
+ */
+function playbookDeps(req) {
+  return {
+    linkPlaybook: async ({ agentId, sourceFileIds }) => {
+      const Agent = mongoose.models.Agent;
+      const File = mongoose.models.File;
+      const template = await Agent.findOne({ name: TEMPLATE_NAME }, 'tool_resources').lean();
+      const playbook = new Set(template?.tool_resources?.file_search?.file_ids ?? []);
+      const link = sourceFileIds.filter((id) => playbook.has(id));
+      const leftOutIds = sourceFileIds.filter((id) => !playbook.has(id));
+      const leftOut = leftOutIds.length
+        ? (await File.find({ file_id: { $in: leftOutIds } }, 'filename').lean()).map(
+            (f) => f.filename,
+          )
+        : [];
+      if (link.length > 0) {
+        const agent = await Agent.findOne({ id: agentId }, 'tool_resources tools').lean();
+        const current = agent?.tool_resources?.file_search?.file_ids ?? [];
+        await db.updateAgent(
+          { id: agentId },
+          {
+            tool_resources: {
+              ...(agent?.tool_resources ?? {}),
+              file_search: {
+                ...(agent?.tool_resources?.file_search ?? {}),
+                file_ids: [...new Set([...current, ...link])],
+              },
+            },
+            tools: [...new Set([...(agent?.tools ?? []), 'file_search'])],
+          },
+          { updatingUserId: req.user.id },
+        );
+      }
+      return {
+        linked_files: link.length,
+        ...(leftOut.length ? { left_out_files: leftOut } : {}),
+      };
+    },
+  };
+}
+
 function brandDeps(req) {
   return {
     fetch: globalThis.fetch,
@@ -362,6 +413,7 @@ async function initialize({
         },
         via: null,
         brandDeps: brandDeps(req),
+        playbook: playbookDeps(req),
       };
       const server = buildServer({ roles, audit, ctx, label: clientLabel(req) });
       const transport = new StreamableHTTPServerTransport({

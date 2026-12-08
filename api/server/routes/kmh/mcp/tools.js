@@ -139,7 +139,7 @@ const TOOLS = [
   {
     name: 'create_agent',
     description:
-      'Creates a new agent owned by you, shared with the KMH team unless shared is false (or your role cannot share). Optionally copies an existing agent first (from_agent), then applies the given fields. Returns the agent as stored, plus any requested skill or MCP server that was dropped.',
+      'Creates a new agent owned by you, shared with the KMH team unless shared is false (or your role cannot share). Optionally copies an existing agent first (from_agent), then applies the given fields. A new EmotiCopy brand agent is a copy of "KMH Template": the copy links the 69 shared playbook files (never re-upload them), keeps no Klaviyo/Stratos connection and leaves out any brand training file; add the brand\'s own training file with add_agent_file, fill the BRAND block in the instructions with update_agent, then run connect_brand. Returns the agent as stored, what knowledge was linked, and anything left out or dropped.',
     inputSchema: {
       name: z.string().min(1),
       ...editable,
@@ -159,7 +159,7 @@ const TOOLS = [
         .describe('Copy this agent (id or exact name) first.'),
     },
     agentRef: (args) => args.name,
-    handler: async (args, { client }) => createAgent(client, args),
+    handler: async (args, { client, playbook }) => createAgent(client, args, playbook),
   },
   {
     name: 'update_agent',

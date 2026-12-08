@@ -524,10 +524,40 @@ async function copySource(client, ref) {
       base[f] = from[f];
     }
   }
-  return base;
+  /**
+   * A copy must never inherit the source brand's Klaviyo or Stratos: a new
+   * brand's agent filing drafts into another brand's Stratos planner is the
+   * mistake this prevents. They are left out and reported.
+   */
+  const droppedConnections = [];
+  if (Array.isArray(base.tools)) {
+    base.tools = base.tools.filter((t) => {
+      const server = mcpServerOf(t);
+      if (server && BRAND_SERVER.test(server)) {
+        droppedConnections.push(server);
+        return false;
+      }
+      return true;
+    });
+  }
+  return {
+    base,
+    fileIds: from.tool_resources?.file_search?.file_ids ?? [],
+    droppedConnections: uniq(droppedConnections),
+  };
 }
 
-async function createAgent(client, input) {
+/** Per-brand connections: klaviyo-<brand> (read) and stratos-<brand> (writes drafts). */
+const BRAND_SERVER = /^(klaviyo|stratos)-/;
+
+/**
+ * @param {object} client
+ * @param {object} input
+ * @param {{ linkPlaybook?: (p: { agentId: string, sourceFileIds: string[] }) => Promise<object> }} [deps]
+ *   links the source's shared playbook files to the copy server-side (Libre
+ *   itself drops links to files the caller did not upload); see index.js.
+ */
+async function createAgent(client, input, deps = {}) {
   if (!input?.name) {
     throw new ToolError('invalid_input', 'An agent needs a name.');
   }
@@ -539,7 +569,8 @@ async function createAgent(client, input) {
   ]);
 
   await refuseBlockedSkills(client, catalogue, input.skills);
-  const base = input.from_agent ? await copySource(client, input.from_agent) : {};
+  const source = input.from_agent ? await copySource(client, input.from_agent) : null;
+  const base = source?.base ?? {};
 
   const payload = { ...base, name: input.name };
   for (const f of ['description', 'instructions', 'category']) {
@@ -567,6 +598,19 @@ async function createAgent(client, input) {
 
   const created = await client.json('POST', '/api/agents', { body: payload });
   // The agent exists now: no later failure may hide it, or a retry duplicates it.
+  let knowledge;
+  let knowledgeError;
+  if (source && source.fileIds.length > 0) {
+    if (deps.linkPlaybook) {
+      try {
+        knowledge = await deps.linkPlaybook({ agentId: created.id, sourceFileIds: source.fileIds });
+      } catch (err) {
+        knowledgeError = err.message;
+      }
+    } else {
+      knowledgeError = 'knowledge files were not copied';
+    }
+  }
   let readBackError;
   try {
     const after = await expanded(client, created.id);
@@ -596,6 +640,12 @@ async function createAgent(client, input) {
   return {
     agent,
     dropped: uniq(dropped),
+    ...(knowledge && { knowledge }),
+    ...(source?.droppedConnections.length && {
+      left_out_connections: source.droppedConnections,
+      note: "The copy does not keep the source brand's Klaviyo/Stratos. Connect this brand with connect_brand (agent: this agent).",
+    }),
+    ...(knowledgeError && { knowledge_error: knowledgeError }),
     ...(readBackError && { read_back_error: readBackError }),
     ...(shareError && { share_error: shareError }),
   };

@@ -145,6 +145,77 @@ describe('createAgent', () => {
     expect(body.tool_resources).toBeUndefined();
   });
 
+  describe('copying a brand agent', () => {
+    const live = {
+      id: 'agent_a',
+      _id: 'mongoA',
+      name: 'EmotiCopy | Arrowhead',
+      instructions: '- Brand: Arrowhead',
+      provider: 'anthropic',
+      model: 'claude-sonnet-5',
+      tools: [
+        'file_search',
+        'sys__all__sys_mcp_klaviyo-arrowhead',
+        'stratos_create_campaigns_mcp_stratos-arrowhead',
+        'sys__all__sys_mcp_shopify-tools',
+      ],
+      tool_resources: { file_search: { file_ids: ['p1', 'p2', 'arrowhead-training'] } },
+    };
+    const clientFor = () =>
+      fakeClient(
+        routes({ 'GET /api/agents/agent_a': live, 'GET /api/agents/agent_a/expanded': live }),
+        {
+          '/api/agents': [{ id: 'agent_a', name: 'EmotiCopy | Arrowhead' }],
+          '/api/skills': skills,
+        },
+      );
+
+    it("never keeps the source brand's Klaviyo or Stratos, and says so", async () => {
+      const c = clientFor();
+      const res = await createAgent(c, { name: 'EmotiCopy | Wipertech', from_agent: 'agent_a' });
+      expect(c.sent['POST /api/agents'].tools).toEqual([
+        'file_search',
+        'sys__all__sys_mcp_shopify-tools',
+      ]);
+      expect(res.left_out_connections).toEqual(['klaviyo-arrowhead', 'stratos-arrowhead']);
+      expect(res.note).toMatch(/connect_brand/);
+    });
+
+    it('links the knowledge through linkPlaybook with the source file ids, after the agent exists', async () => {
+      const c = clientFor();
+      const linkPlaybook = jest.fn(async () => ({
+        linked_files: 2,
+        left_out_files: ['arrowhead-training.md'],
+      }));
+      const res = await createAgent(
+        c,
+        { name: 'EmotiCopy | Wipertech', from_agent: 'agent_a' },
+        { linkPlaybook },
+      );
+      expect(linkPlaybook).toHaveBeenCalledWith({
+        agentId: 'agent_new',
+        sourceFileIds: ['p1', 'p2', 'arrowhead-training'],
+      });
+      expect(res.knowledge).toEqual({ linked_files: 2, left_out_files: ['arrowhead-training.md'] });
+      expect(c.sent['POST /api/agents'].tool_resources).toBeUndefined();
+    });
+
+    it('keeps the agent and reports when linking fails', async () => {
+      const c = clientFor();
+      const res = await createAgent(
+        c,
+        { name: 'EmotiCopy | Wipertech', from_agent: 'agent_a' },
+        {
+          linkPlaybook: async () => {
+            throw new Error('db down');
+          },
+        },
+      );
+      expect(res.agent.id).toBe('agent_new');
+      expect(res.knowledge_error).toBe('db down');
+    });
+  });
+
   describe('from an agent the caller can only view (/expanded is 403)', () => {
     const forbidden = () => {
       throw new LibreError('Forbidden', { status: 403 });
@@ -184,11 +255,12 @@ describe('createAgent', () => {
         skills: ['sk2'],
         skills_enabled: true,
         skills_scope: 'selected',
-        tools: ['sys__all__sys_mcp_klaviyo-x'],
+        tools: [],
         category: 'tpl',
         conversation_starters: ['hi'],
       });
       expect(res.agent.id).toBe('agent_new');
+      expect(res.left_out_connections).toEqual(['klaviyo-x']);
     });
 
     it('refuses with from_agent_not_editable when the plain read has no instructions', async () => {
