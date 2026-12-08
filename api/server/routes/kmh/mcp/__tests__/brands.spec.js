@@ -246,3 +246,60 @@ describe('connectBrand', () => {
     expect(slugify('Collars & Co.')).toBe('collars-co');
   });
 });
+
+describe('disconnectBrand', () => {
+  const { disconnectBrand } = require('../brands');
+  const ddeps = (servers) => ({
+    findServer: jest.fn(async (name) => servers[name] ?? null),
+    detachFromAgents: jest.fn(async (name) =>
+      name.startsWith('klaviyo') ? ['EmotiCopy | Wipertech'] : ['EmotiCopy | Wipertech', 'Other'],
+    ),
+    removeServer: jest.fn(async () => {}),
+  });
+
+  it('detaches and removes both servers once confirmed', async () => {
+    const d = ddeps({ 'klaviyo-wipertech': { dbId: 'a' }, 'stratos-wipertech': { dbId: 'b' } });
+    const out = await disconnectBrand({ brand: 'Wipertech', confirm: 'wipertech' }, d);
+    expect(out).toEqual({
+      slug: 'wipertech',
+      removed: ['klaviyo-wipertech', 'stratos-wipertech'],
+      detached_from: ['EmotiCopy | Wipertech', 'Other'],
+      not_found: [],
+    });
+    expect(d.detachFromAgents.mock.invocationCallOrder[0]).toBeLessThan(
+      d.removeServer.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('needs the exact confirm and changes nothing without it', async () => {
+    const d = ddeps({ 'klaviyo-wipertech': { dbId: 'a' } });
+    await expect(
+      disconnectBrand({ brand: 'Wipertech', confirm: 'Wipertech' }, d),
+    ).rejects.toMatchObject({ code: 'confirm_mismatch' });
+    expect(d.removeServer).not.toHaveBeenCalled();
+  });
+
+  it('refuses a server from the original configuration', async () => {
+    const d = ddeps({ 'klaviyo-arrowhead': { dbId: null } });
+    await expect(
+      disconnectBrand({ brand: 'Arrowhead', confirm: 'arrowhead' }, d),
+    ).rejects.toMatchObject({ code: 'not_removable' });
+    expect(d.removeServer).not.toHaveBeenCalled();
+    expect(d.detachFromAgents).not.toHaveBeenCalled();
+  });
+
+  it('removes the half that exists and reports the other', async () => {
+    const out = await disconnectBrand(
+      { brand: 'Wipertech', confirm: 'wipertech' },
+      ddeps({ 'stratos-wipertech': { dbId: 'b' } }),
+    );
+    expect(out.removed).toEqual(['stratos-wipertech']);
+    expect(out.not_found).toEqual(['klaviyo-wipertech']);
+  });
+
+  it('says so when there is nothing to remove', async () => {
+    await expect(
+      disconnectBrand({ brand: 'Nope', confirm: 'nope' }, ddeps({})),
+    ).rejects.toMatchObject({ code: 'not_found' });
+  });
+});

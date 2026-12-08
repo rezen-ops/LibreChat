@@ -12,7 +12,7 @@ const {
 } = require('./agents');
 const { listAgentFiles, addAgentFile, removeAgentFile } = require('./files');
 const { askAgent, getReply, approveAction } = require('./chat');
-const { connectBrand } = require('./brands');
+const { connectBrand, disconnectBrand } = require('./brands');
 const { TOOL_POWER, can } = require('./roles');
 
 /**
@@ -244,6 +244,17 @@ const TOOLS = [
     },
     agentRef: (args) => args.agent,
     handler: async (args, { client, brandDeps }) => connectBrand(client, args, brandDeps),
+  },
+  {
+    name: 'disconnect_brand',
+    description:
+      "Removes a brand's klaviyo-<brand> and stratos-<brand> servers that connect_brand created, and detaches them from every agent that uses them. Admins only. Requires confirm equal to the brand's server name part (e.g. \"wipertech\"). Brands from Libre's original configuration can't be removed here. The brand's connection in the Klaviyo and Stratos services is kept.",
+    inputSchema: {
+      brand: z.string().min(1).describe('The brand name, as given to connect_brand.'),
+      slug: z.string().optional().describe('Only if connect_brand was given a slug.'),
+      confirm: z.string().describe('The server name part, e.g. "wipertech", to confirm.'),
+    },
+    handler: async (args, { brandDeps }) => disconnectBrand(args, brandDeps),
   },
   {
     name: 'delete_agent',

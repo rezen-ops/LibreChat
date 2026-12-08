@@ -40,6 +40,7 @@ const TOOL_POWER = Object.freeze({
   share_agent: 'share',
   delete_agent: 'delete',
   connect_brand: 'servers',
+  disconnect_brand: 'servers',
 });
 
 /** In the production image the repo root is /app. */

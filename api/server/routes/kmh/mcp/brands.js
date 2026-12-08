@@ -283,4 +283,49 @@ async function connectBrand(client, input, deps) {
   return out;
 }
 
-module.exports = { connectBrand, slugify, serviceConfig };
+/**
+ * Removes a brand's klaviyo-<slug> / stratos-<slug> servers that connect_brand
+ * created (database servers), after detaching them from every agent. Servers
+ * from librechat.yaml (the original fleet) are refused: they are config, not
+ * something the MCP may delete. The brand's tokens in the Klaviyo and Stratos
+ * services are left alone (other connections may share them).
+ *
+ * @param {object} input { brand, slug?, confirm }
+ * @param {object} deps { findServer(name) -> {dbId}|null, detachFromAgents(name) -> string[], removeServer(name) }
+ */
+async function disconnectBrand(input, deps) {
+  const slug = slugify(input.slug || input.brand);
+  if (!slug) {
+    throw new ToolError('bad_brand', 'brand is required.');
+  }
+  if (input.confirm !== slug) {
+    throw new ToolError(
+      'confirm_mismatch',
+      `This removes klaviyo-${slug} and stratos-${slug} from Libre and from every agent using them. Repeat with confirm set to exactly "${slug}".`,
+    );
+  }
+  const out = { slug, removed: [], detached_from: [], not_found: [] };
+  for (const name of [`klaviyo-${slug}`, `stratos-${slug}`]) {
+    const server = await deps.findServer(name);
+    if (!server) {
+      out.not_found.push(name);
+      continue;
+    }
+    if (!server.dbId) {
+      throw new ToolError(
+        'not_removable',
+        `${name} is part of Libre's configuration (the original brand fleet), not something connect_brand made. Ask Stan.`,
+      );
+    }
+    const agents = await deps.detachFromAgents(name);
+    await deps.removeServer(name);
+    out.removed.push(name);
+    out.detached_from.push(...agents.filter((a) => !out.detached_from.includes(a)));
+  }
+  if (out.removed.length === 0) {
+    throw new ToolError('not_found', `There is no klaviyo-${slug} or stratos-${slug} to remove.`);
+  }
+  return out;
+}
+
+module.exports = { connectBrand, disconnectBrand, slugify, serviceConfig };

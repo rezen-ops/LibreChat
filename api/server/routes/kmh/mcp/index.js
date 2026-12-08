@@ -126,6 +126,8 @@ function clientLabel(req) {
  * timeouts, then grant the team and admins view. Required lazily: these pull
  * in the MCP registry, which only exists once the app has booted.
  */
+const escapeRegex = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 /** The agent new EmotiCopy brand agents are copied from; its files are the shared playbook. */
 const TEMPLATE_NAME = 'KMH Template';
 
@@ -200,6 +202,34 @@ function brandDeps(req) {
       } finally {
         MCPConnection.clearCooldown(placeholder);
       }
+    },
+    findServer: async (name) => {
+      const { getMCPServersRegistry } = require('~/config');
+      const config = await getMCPServersRegistry().getServerConfig(name, req.user.id);
+      return config ? { dbId: config.dbId ?? null } : null;
+    },
+    detachFromAgents: async (name) => {
+      const Agent = mongoose.models.Agent;
+      const suffix = `_mcp_${name}`;
+      const all = await Agent.find(
+        { tools: { $regex: `${escapeRegex(suffix)}$` } },
+        'id name tools',
+      ).lean();
+      const names = [];
+      for (const agent of all) {
+        const tools = (agent.tools ?? []).filter((t) => !t.endsWith(suffix));
+        if (tools.length !== (agent.tools ?? []).length) {
+          await db.updateAgent({ id: agent.id }, { tools }, { updatingUserId: req.user.id });
+          names.push(agent.name);
+        }
+      }
+      return names;
+    },
+    removeServer: async (name) => {
+      const { getMCPServersRegistry } = require('~/config');
+      const { invalidateCachedTools } = require('~/server/services/Config');
+      await invalidateCachedTools({ userId: req.user.id, serverName: name });
+      await getMCPServersRegistry().removeServer(name, 'DB', req.user.id);
     },
     shareWithTeam: async (dbId) => {
       const { grantPermission } = require('~/server/services/PermissionService');
