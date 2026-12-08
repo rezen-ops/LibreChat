@@ -49,6 +49,15 @@ function validate(input) {
       throw new ToolError('bad_input', `${f} is required (it fills the agent's BRAND block).`);
     }
   }
+  if (
+    input.klaviyo_private_key !== undefined &&
+    !String(input.klaviyo_private_key).trim().startsWith('pk_')
+  ) {
+    throw new ToolError(
+      'bad_klaviyo_key',
+      "klaviyo_private_key must be the brand's Klaviyo private API key (starts with pk_).",
+    );
+  }
   const filename = (input.training_filename || `${slug}-training.md`).trim();
   if (!/\.(md|txt|pdf|docx)$/i.test(filename)) {
     throw new ToolError('bad_input', 'training_filename must end in .md, .txt, .pdf or .docx.');

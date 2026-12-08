@@ -258,6 +258,7 @@ describe('onboardBrand', () => {
     [{ archetype: '' }, /archetype is required/],
     [{ market: ' ' }, /market is required/],
     [{ training_filename: 'notes.exe' }, /must end in/],
+    [{ klaviyo_private_key: 'sk_wrong' }, /starts with pk_/],
   ])('validates %j before touching anything', async (over, message) => {
     world();
     await expect(onboardBrand(client, { ...INPUT, ...over }, deps)).rejects.toMatchObject({
