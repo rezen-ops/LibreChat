@@ -282,7 +282,8 @@ mcpServers:
   # Hand-written, not generated: keep it when pasting in generator output.
   # Agents carry only perplexity_search ($5 per 1,000) and perplexity_context
   # ($1 per 1,000 pages), picked tool by tool (FLEET_TOOLS in
-  # scripts/lc-client.mjs). The server's ask/reason/research tools run
+  # scripts/lc-client.mjs). LibreChat strips the `perplexity_` prefix: agents
+  # store and the model sees search_mcp_perplexity and context_mcp_perplexity. The server's ask/reason/research tools run
   # Perplexity's own model on top of ours, at a cost per call nobody can cap,
   # so they are left off. Key: PERPLEXITY_API_KEY in Railway.
   perplexity:
@@ -293,11 +294,11 @@ mcpServers:
     headers:
       Authorization: 'Bearer ${PERPLEXITY_API_KEY}'
     serverInstructions: |
-      Use perplexity_search when the answer depends on the world outside your
+      Use search_mcp_perplexity when the answer depends on the world outside your
       material: something current, a real dated moment, category or market
       news, what a term means, or checking a claim. Search with a specific
       query; one or two searches usually settle it. When the snippets are not
-      enough, read the best page with perplexity_context.
+      enough, read the best page with context_mcp_perplexity.
 
       Every fact you take from the web carries its URL, so the person can check
       it. Web results never override what the person told you, live account
